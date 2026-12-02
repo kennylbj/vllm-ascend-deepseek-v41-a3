@@ -1,0 +1,268 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py
+index 6ccd37e..4832a09 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py
+@@ -186,6 +186,18 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
+         if cache is not None and request is not None:
+             cache.save(request, through_tokens, block_ids)
+ 
++    def shutdown(self):
++        """Release the lookup RPC resources owned by this connector."""
++        try:
++            if self.connector_scheduler is not None:
++                client = self.connector_scheduler.client
++                if client is not None:
++                    client.close()
++        finally:
++            if hasattr(self, "lookup_server"):
++                self.lookup_server.close()
++            super().shutdown()
++
+     ############################################################
+     # Scheduler Side Methods
+     ############################################################
+@@ -480,32 +492,69 @@ class LookupKeyServer:
+ 
+         self.pool_worker = pool_worker
+         self.running = True
++        self._closed = False
+ 
+         def process_request():
+-            while self.running:
+-                all_frames = self.socket.recv_multipart(copy=False)
+-                token_len = int.from_bytes(all_frames[0], byteorder="big")
+-                kv_group_ids = self.decoder.decode([all_frames[1]])
+-                hbm_hit_tokens = int.from_bytes(all_frames[2], byteorder="big")
+-                hashes_str = self.decoder.decode(all_frames[3:])
+-                result = self.pool_worker.lookup_scheduler(
+-                    token_len,
+-                    hashes_str,
+-                    kv_group_ids,
+-                    use_layerwise=False,
+-                    hbm_hit_tokens=hbm_hit_tokens,
+-                )
+-                logger.debug(
+-                    "KV pool lookup response token_len=%d groups=%s hit_tokens=%d",
+-                    token_len,
+-                    kv_group_ids,
+-                    result,
+-                )
+-                response = result.to_bytes(4, "big")
+-                self.socket.send(response)
++            poller = zmq.Poller()  # type: ignore[attr-defined]
++            poller.register(self.socket, zmq.POLLIN)  # type: ignore[attr-defined]
++            try:
++                while self.running:
++                    if not poller.poll(timeout=100):
++                        continue
++
++                    # A failed receive leaves a REP socket in an unknown
++                    # protocol state. Do not try to send a synthetic reply.
++                    try:
++                        all_frames = self.socket.recv_multipart(copy=False)
++                    except zmq.ZMQError:  # type: ignore[attr-defined]
++                        if self.running:
++                            logger.exception("Failed to receive KV pool lookup request")
++                        break
++
++                    try:
++                        token_len = int.from_bytes(all_frames[0], byteorder="big")
++                        kv_group_ids = self.decoder.decode([all_frames[1]])
++                        hbm_hit_tokens = int.from_bytes(all_frames[2], byteorder="big")
++                        hashes_str = self.decoder.decode(all_frames[3:])
++                        result = self.pool_worker.lookup_scheduler(
++                            token_len,
++                            hashes_str,
++                            kv_group_ids,
++                            use_layerwise=False,
++                            hbm_hit_tokens=hbm_hit_tokens,
++                        )
++                        logger.debug(
++                            "KV pool lookup response token_len=%d groups=%s hit_tokens=%d",
++                            token_len,
++                            kv_group_ids,
++                            result,
++                        )
++                        response = result.to_bytes(4, "big")
++                    except Exception:
++                        logger.exception("KV pool lookup handler failed; reporting 0 hit tokens")
++                        response = (0).to_bytes(4, "big")
++
++                    try:
++                        self.socket.send(response)
++                    except zmq.ZMQError:  # type: ignore[attr-defined]
++                        if self.running:
++                            logger.exception("Failed to send KV pool lookup response")
++                        break
++            finally:
++                self.socket.close(linger=0)
++                self.ctx.term()
+ 
+         self.thread = threading.Thread(target=process_request, daemon=True)
+         self.thread.start()
+ 
+     def close(self):
+-        self.socket.close(linger=0)
++        if self._closed:
++            return
++        self._closed = True
++        self.running = False
++        self.thread.join(timeout=1)
++        if self.thread.is_alive():
++            logger.warning(
++                "KV pool lookup server thread did not stop within 1 second; "
++                "the active lookup handler may still be running"
++            )
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metrics.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metrics.py
+index c7e5be4..aac3c71 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metrics.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metrics.py
+@@ -44,6 +44,9 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
+         return not self.data
+ 
+     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
++        for name in ("lookup_count", "lookup_seconds"):
++            if name in other.data:
++                self.data[name] = self.data.get(name, 0) + other.data[name]
+         if durations := other.data.get("load_get_duration_seconds"):
+             self.data.setdefault("load_get_duration_seconds", []).extend(durations)
+         if num_keys := other.data.get("load_get_keys"):
+@@ -62,6 +65,9 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
+             reduced["ascend_store_load_get_count"] = len(durations)
+             reduced["ascend_store_load_get_avg_ms"] = round(fmean(durations) * 1e3, 3)
+             reduced["ascend_store_load_get_keys"] = self.data.get("load_get_keys", 0)
++        if count := self.data.get("lookup_count"):
++            reduced["ascend_store_lookup_count"] = count
++            reduced["ascend_store_lookup_avg_ms"] = round(1000 * self.data["lookup_seconds"] / count, 3)
+         return reduced
+ 
+     def record_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:
+@@ -115,6 +121,16 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
+             ),
+             per_engine_labelvalues,
+         )
++        self._lookup_metrics = {
++            name: create_metric_per_engine(
++                self._counter_cls(name=f"vllm:ascend_store_{name}_total", documentation=description, labelnames=labelnames),
++                per_engine_labelvalues,
++            )
++            for name, description in (
++                ("lookup_count", "Scheduler external KV lookup RPC calls, including failed calls."),
++                ("lookup_seconds", "Total wall time of scheduler external KV lookup RPC calls."),
++            )
++        }
+         self._load_get_keys = create_metric_per_engine(
+             self._counter_cls(
+                 name="vllm:ascend_store_load_get_keys_total",
+@@ -125,6 +141,9 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
+         )
+ 
+     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0) -> None:
++        for name, metrics in self._lookup_metrics.items():
++            if name in transfer_stats_data and engine_idx in metrics:
++                metrics[engine_idx].inc(transfer_stats_data[name])
+         metric = self._load_get_duration.get(engine_idx)
+         if metric is not None:
+             for duration in transfer_stats_data.get("load_get_duration_seconds", ()):
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
+index fb6189d..c814ac1 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
+@@ -256,6 +256,8 @@ class KVPoolScheduler:
+                 ).has_layer_reuse
+         self.model_name = model_config.model.split("/")[-1]
+ 
++        self.lookup_count = 0
++        self.lookup_seconds = 0.0
+         self.client: LookupKeyClient | None = None
+         # PERF-TUNE(3): cross-request block hit cache for the scheduler-side
+         # layerwise lookup. A block's all-rank presence only changes on save
+@@ -687,14 +689,17 @@ class KVPoolScheduler:
+             else:
+                 if num_computed_tokens >= token_len:
+                     return 0, False
+-                if self.client is None:
++                if self.client is None or self.client.closed:
+                     self.client = LookupKeyClient(self.vllm_config)
++                started = time.monotonic()
+                 num_external_hit_tokens = self.client.lookup(
+                     token_len,
+                     request.block_hashes,
+                     self.kv_cache_group_ids,
+                     hbm_hit_tokens=num_computed_tokens,
+                 )
++                self.lookup_count += 1
++                self.lookup_seconds += time.monotonic() - started
+ 
+         if num_external_hit_tokens == 0:
+             return 0, False
+@@ -1189,7 +1194,12 @@ class KVPoolScheduler:
+             self._loading_req_ids.difference_update(finished_recving)
+ 
+     def get_stats(self) -> AscendStoreKVConnectorStats | None:
+-        return None
++        if not self.lookup_count:
++            return None
++        stats = AscendStoreKVConnectorStats(data={"lookup_count": self.lookup_count, "lookup_seconds": self.lookup_seconds})
++        self.lookup_count = 0
++        self.lookup_seconds = 0.0
++        return stats
+ 
+ 
+ class LookupKeyClient:
+@@ -1203,6 +1213,9 @@ class LookupKeyClient:
+             zmq.REQ,  # type: ignore[attr-defined]
+             bind=False,
+         )
++        self.socket.setsockopt(zmq.SNDTIMEO, 1000)  # type: ignore[attr-defined]
++        self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
++        self._closed = False
+ 
+     def lookup(
+         self,
+@@ -1211,6 +1224,9 @@ class LookupKeyClient:
+         kv_cache_group_ids: list[int] | None = None,
+         hbm_hit_tokens: int = 0,
+     ) -> int:
++        if self._closed:
++            return 0
++
+         kv_cache_group_ids = kv_cache_group_ids or [0]
+         hash_strs = [h.hex() for h in block_hashes]
+         hash_frames = self.encoder.encode(hash_strs)
+@@ -1221,13 +1237,30 @@ class LookupKeyClient:
+             hbm_hit_tokens.to_bytes(4, byteorder="big"),
+             *hash_frames,
+         ]
+-        self.socket.send_multipart(all_frames, copy=False)
+-        resp = self.socket.recv()
+-        result = int.from_bytes(resp, "big")
+-        return result
++        try:
++            self.socket.send_multipart(all_frames, copy=False)
++            resp = self.socket.recv()
++        except zmq.ZMQError:  # type: ignore[attr-defined]
++            logger.exception("KV pool lookup failed; reporting 0 hit tokens")
++            self.close()
++            return 0
++
++        return int.from_bytes(resp, "big")
+ 
+     def close(self):
+-        self.socket.close(linger=0)
++        if self._closed:
++            return
++        self._closed = True
++        try:
++            self.socket.close(linger=0)
++        finally:
++            # Each client owns a private context. Close it too so repeated
++            # lookup failures do not leak ZeroMQ IO threads.
++            self.ctx.term()
++
++    @property
++    def closed(self) -> bool:
++        return self._closed
+ 
+ 
+ def get_zmq_rpc_path_lookup(vllm_config: "VllmConfig") -> str:

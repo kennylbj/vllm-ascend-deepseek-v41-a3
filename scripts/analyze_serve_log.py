@@ -40,11 +40,11 @@ KV_SIZE_RE = re.compile(r"KV cache size: ([\d,]+) tokens")
 
 
 class Sample(object):
-    __slots__ = ("prompt", "gen", "running", "waiting", "kv", "hit", "drafted")
+    __slots__ = ("prompt", "gen", "running", "waiting", "kv", "hit", "drafted", "accepted")
 
     def __init__(self, prompt, gen, running, waiting, kv, hit):
         self.prompt, self.gen, self.running, self.waiting = prompt, gen, running, waiting
-        self.kv, self.hit, self.drafted = kv, hit, None
+        self.kv, self.hit, self.drafted, self.accepted = kv, hit, None, None
 
 
 def _secs(mo, dd, hh, mi, ss):
@@ -56,27 +56,31 @@ def parse_log(lines):
     """Return ({engine: {window: Sample}}, kv_cache_tokens or None)."""
     samples = collections.defaultdict(dict)
     kv_tokens = None
+    spec = {}
     for line in lines:
         m = STAT_RE.search(line)
         if m:
             mo, dd, hh, mi, ss, eng = m.groups()[:6]
             prompt, gen, run, wait, kv, hit = m.groups()[6:]
-            k = int(round(_secs(mo, dd, hh, mi, ss) / WINDOW_S))
+            k = _secs(mo, dd, hh, mi, ss) // int(WINDOW_S)
             samples[int(eng)][k] = Sample(float(prompt), float(gen), int(run), int(wait),
                                           float(kv), float(hit) if hit else None)
             continue
         m = SPEC_RE.search(line)
         if m:
             eng, mo, dd, hh, mi, ss, drafted = m.groups()
-            k = int(round(_secs(mo, dd, hh, mi, ss) / WINDOW_S))
-            s = samples.get(int(eng), {}).get(k)
-            if s is not None:
-                s.drafted = int(drafted)
+            k = _secs(mo, dd, hh, mi, ss) // int(WINDOW_S)
+            accepted = re.search(r"Accepted: (\d+) tokens", line)
+            spec[int(eng), k] = (int(drafted), int(accepted[1]) if accepted else None)
             continue
         if kv_tokens is None:
             m = KV_SIZE_RE.search(line)
             if m:
                 kv_tokens = int(m.group(1).replace(",", ""))
+    for (eng, k), (drafted, accepted) in spec.items():
+        sample = samples.get(eng, {}).get(k)
+        if sample is not None:
+            sample.drafted, sample.accepted = drafted, accepted
     return samples, kv_tokens
 
 
@@ -108,6 +112,49 @@ def _parse_hhmm(text):
 
 def _state(gen, stall, healthy):
     return "S" if gen <= stall else ("H" if gen >= healthy else "M")
+
+
+def multi_rank_report(samples, engines, since=None, until=None):
+    lo, hi = _parse_hhmm(since), _parse_hhmm(until)
+    minutes = collections.defaultdict(lambda: collections.defaultdict(list))
+    for rank in engines:
+        for k, sample in samples.get(rank, {}).items():
+            t = _tod(k)
+            if (lo is None or t >= lo) and (hi is None or t <= hi):
+                minutes[k // 6][rank].append(sample)
+    complete = [ranks for ranks in minutes.values() if len(ranks) == len(engines)]
+    lines = ["Ranks %s: %d/%d observed minutes include all ranks" %
+             (engines, len(complete), len(minutes))]
+    fields = ("prompt", "gen", "running", "waiting")
+    for rank in engines:
+        data = [sample for ranks in minutes.values() for sample in ranks.get(rank, ())]
+        missing = sum(rank not in ranks for ranks in minutes.values())
+        lines.append("rank%d: %d samples, %d missing minutes" % (rank, len(data), missing))
+        if data:
+            lines.append("  prompt %.1f, gen %.1f, running %.1f, waiting %.1f, KV %.1f%%" %
+                         tuple(statistics.mean(getattr(sample, key) for sample in data)
+                               for key in fields + ("kv",)))
+            spec = [sample for sample in data if sample.drafted and sample.accepted is not None]
+            if spec:
+                lines.append("  DSpark acceptance %.1f%%" %
+                             (100 * sum(x.accepted for x in spec) / sum(x.drafted for x in spec)))
+    groups = collections.defaultdict(list)
+    totals = []
+    for ranks in complete:
+        prompt, gen, running, waiting = [
+            sum(statistics.mean(getattr(x, key) for x in data) for data in ranks.values())
+            for key in fields]
+        totals.append((prompt, gen, running, waiting))
+        concurrency = "<20" if running < 20 else "20-<30" if running < 30 else "30-<40" if running < 40 else ">=40"
+        prefill = "<2500" if prompt < 2500 else "2500-<7500" if prompt < 7500 else ">=7500"
+        groups[concurrency, prefill].append(gen)
+    if totals:
+        lines.append("All-rank minute means: prompt %.1f tok/s, gen %.1f tok/s, running %.1f, waiting %.1f" %
+                     tuple(statistics.mean(values) for values in zip(*totals)))
+    for (concurrency, prefill), values in sorted(groups.items()):
+        lines.append("running %s, input %s: %d minutes, gen %.1f tok/s" %
+                     (concurrency, prefill, len(values), statistics.mean(values)))
+    return "\n".join(lines)
 
 
 def analyze(samples, kv_tokens=None, since=None, until=None, stall=40.0, healthy=150.0,
@@ -338,13 +385,18 @@ def main(argv=None):
     ap.add_argument("--bucket-minutes", type=int, default=20)
     ap.add_argument("--kv-tokens", type=int, default=None,
                     help="KV cache tokens per rank (default: parsed from the log's 'KV cache size' line)")
+    ap.add_argument("--expected-ranks", type=int, help="expected DP size")
     args = ap.parse_args(argv)
 
-    lines = []
-    for path in args.log:
-        with open(path, errors="replace") as fh:
-            lines.extend(fh)
-    samples, kv_tokens = parse_log(lines)
+    def lines():
+        for path in args.log:
+            with open(path, errors="replace") as fh:
+                yield from fh
+    samples, kv_tokens = parse_log(lines())
+    engines = sorted(set(samples) | set(range(args.expected_ranks or 0)))
+    if len(engines) > 2:
+        print(multi_rank_report(samples, engines, args.since, args.until))
+        return 0 if samples else 1
     rep = analyze(samples, kv_tokens=args.kv_tokens or kv_tokens, since=args.since, until=args.until,
                   stall=args.stall_threshold, healthy=args.healthy_threshold,
                   min_running=args.min_running, bucket_min=args.bucket_minutes)

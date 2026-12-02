@@ -69,7 +69,7 @@ DSV41_ROUTER_KV_HIGH=0.90         # KV 使用率 ≥ 此值视为饱和
 DSV41_ROUTER_SAT_PENALTY=32768    # 饱和/排队 rank 的罚分（token）
 DSV41_ROUTER_PREFILL_WEIGHT=0.5   # 已排队 prefill token 的权重
 DSV41_ROUTER_LOAD_INTERVAL=2      # 抓取 /metrics 的间隔（秒），0 关闭
-DSV41_ROUTER_MAX_SKEW=8           # 仅 legacy 使用
+DSV41_ROUTER_MAX_SKEW=8           # cost 与 legacy 均使用
 
 bash scripts/serve.sh
 STATUS=1 bash scripts/serve.sh

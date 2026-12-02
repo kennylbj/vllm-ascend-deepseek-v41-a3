@@ -387,6 +387,28 @@ DRAM 加载 KV，执行中的请求仍需要 NPU KV 空间。
 
 ## 11. 升级、回滚与卸载
 
+### 已有 rc2 A3 节点升级
+
+保留现有生产模型、DP/TP、端口及 Memcache 配置。W4A8 DP4/TP4
+生产节点继续使用每 worker 16 GiB DRAM（256 GiB 总计）。
+备份 `config/dsv41.local.env`，将其中显式配置的
+`DSV41_HCCL_BUFFSIZE` 改为 512。无需重新下载 rc2 镜像或权重。
+
+维护窗口内停止 watchdog 和服务，更新项目源码后重新创建运行容器，
+使新的 0103 KV lookup 补丁与现有补丁序列一起应用到干净的源码基线。
+
+```bash
+bash scripts/watchdog.sh stop
+STOP=1 bash scripts/serve.sh
+bash scripts/container.sh recreate
+bash scripts/watchdog.sh start
+bash scripts/watchdog.sh status
+```
+
+如通过 systemd 管理 watchdog，先停止对应单元，升级后重新启动该单元。
+确认 /health 返回 200 后执行生成请求验收。DP4 日志分析使用
+`python3 scripts/analyze_serve_log.py --expected-ranks 4 <serve.log>`。
+
 | 场景 | 操作 |
 |---|---|
 | 换镜像 tag | 先 `docker load` 新镜像，改 `DSV41_IMAGE`，`container.sh recreate`；补丁基线是 vllm-ascend `8fde6d4e3`，`up` 会在提交不一致时告警，`apply_patches.sh check` 暴露冲突 |

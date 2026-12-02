@@ -44,7 +44,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_SAFETENSORS_LOAD_STRATEGY:=lazy}"
 : "${DSV41_LOADER_THREADS:=128}"
 : "${DSV41_ENGINE_READY_TIMEOUT_S:=36000}"
-: "${DSV41_HCCL_BUFFSIZE:=${HCCL_BUFFSIZE:-1024}}"
+: "${DSV41_HCCL_BUFFSIZE:=${HCCL_BUFFSIZE:-512}}"
 : "${DSV41_HCCL_OP_EXPANSION_MODE:=AIV}"
 : "${DSV41_TOKENIZER_MODE:=deepseek_v41}"
 : "${DSV41_REASONING_PARSER:=deepseek_v41}"
@@ -59,7 +59,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_KV_EVENTS_BASE_PORT:=5557}"
 : "${DSV41_ROUTER_SCRIPT:=$SELF_DIR/prefix_router.py}"
 : "${DSV41_ROUTER_LOG:=$DSV41_RESULTS/router.log}"
-: "${DSV41_ROUTER_MAX_SKEW:=8}"                # legacy policy only
+: "${DSV41_ROUTER_MAX_SKEW:=8}"
 # cost (default): score ranks in tokens - uncached prompt + queued prefill + KV saturation.
 # legacy: longest prefix wins unless the active-request gap exceeds DSV41_ROUTER_MAX_SKEW.
 : "${DSV41_ROUTER_POLICY:=cost}"
@@ -222,7 +222,7 @@ fi
 # ---- process environment ---------------------------------------------------
 unset NPU_VISIBLE_DEVICES ASCEND_VISIBLE_DEVICES 2>/dev/null || true
 
-export VLLM_ENGINE_READY_TIMEOUT_S
+export VLLM_ENGINE_READY_TIMEOUT_S="$DSV41_ENGINE_READY_TIMEOUT_S"
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_BUFFSIZE="$DSV41_HCCL_BUFFSIZE"
 export HCCL_OP_EXPANSION_MODE="$DSV41_HCCL_OP_EXPANSION_MODE"
@@ -409,9 +409,13 @@ if [ "${ROUTER_RESTART:-0}" = "1" ]; then
   exit 0
 fi
 
+filter_serve_log() {
+  LC_ALL=C awk '/"GET \/(health|metrics) HTTP\/[0-9.]+" 2[0-9][0-9]([[:space:]]|$)/ {next} {print; fflush()}'
+}
+
 if [ "${1:-}" = "run" ]; then
   # Keep the real Python PID and forward signals correctly.
-  exec > >(tee -a "$LOG_FILE") 2>&1
+  exec > >(filter_serve_log | tee -a "$LOG_FILE") 2>&1
   if [ "$DSV41_LB_MODE" = "external" ]; then
     start_router
     trap 'stop_router' EXIT INT TERM
@@ -423,7 +427,7 @@ if [ "${1:-}" = "run" ]; then
   exec "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}"
 fi
 
-nohup "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}" > "$LOG_FILE" 2>&1 &
+nohup "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}" > >(trap '' HUP; filter_serve_log > "$LOG_FILE") 2>&1 &
 cpid=$!
 disown 2>/dev/null || true
 echo "$cpid" > "$DSV41_SERVE_PID_FILE"

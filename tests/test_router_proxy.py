@@ -186,11 +186,11 @@ class ProxyTest(unittest.TestCase):
                             self.assertIn(b"data: [DONE]", await response.read())
                         self.assertEqual([r.completions for r in ranks], [0, 0, 0, 1])
 
-                        ranks[3].close_next = 2
+                        h.router.ranks[3].url = "http://127.0.0.1:0"
                         async with session.post(h.base + "/v1/completions", json=BODY) as response:
                             self.assertEqual(response.status, 200)
                             self.assertIn(b"data: [DONE]", await response.read())
-                        self.assertEqual([r.completions for r in ranks], [1, 0, 0, 3])
+                        self.assertEqual([r.completions for r in ranks], [1, 0, 0, 1])
             finally:
                 for publisher in publishers:
                     publisher.close(linger=0)
@@ -297,16 +297,16 @@ class ProxyTest(unittest.TestCase):
                 self.assertEqual((stats["spills"], stats["sat_avoid"]), (1, 1))
         run(go())
 
-    def test_stale_keepalive_is_retried_on_the_same_rank(self) -> None:
+    def test_disconnect_before_headers_does_not_replay(self) -> None:
         async def go() -> None:
             a, b = FakeRank(), FakeRank()
             a.close_next = 1                       # first attempt: connection dropped
             async with Harness([a, b]) as h:
                 async with aiohttp.ClientSession() as s:
                     async with s.post(h.base + "/v1/completions", json=BODY) as resp:
-                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.status, 502)
                         await resp.read()
-                self.assertEqual(a.completions, 2)  # dropped + retried
+                self.assertEqual(a.completions, 1)
                 self.assertEqual(b.completions, 0)  # prefix-holding rank kept; no re-prefill elsewhere
         run(go())
 

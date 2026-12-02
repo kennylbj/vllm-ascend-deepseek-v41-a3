@@ -88,8 +88,7 @@ LOAD_STALE_S = 10.0          # ignore scraped load older than this
 # with "Broken pipe" (seen in production).
 KEEPALIVE_TIMEOUT_S = 4
 
-# Errors that mean "this pooled connection was already dead" - safe to retry on
-# the same rank once before failing over (nothing was sent to the engine).
+# Connection errors eligible for retries on read-only requests.
 STALE_CONNECTION_ERRORS = (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) + tuple(
     getattr(aiohttp, name) for name in ("ClientConnectionResetError",) if hasattr(aiohttp, name))
 
@@ -186,6 +185,7 @@ class Rank:
     waiting: int | None = None
     kv_cache_size_tokens: float | None = None
     load_ts: float = 0.0
+    consecutive_queued: int = 0
     # Insertion-ordered set of live prefix digests (dict preserves order).
     digests: dict[bytes, None] = field(default_factory=dict)
     digest_counts: dict[bytes, int] = field(default_factory=dict)
@@ -374,32 +374,36 @@ class Router:
     # ---- KV cache events -------------------------------------------------
     async def _kv_event_loop(self, rank: Rank, endpoint: str) -> None:
         assert self.zmq_ctx is not None
-        socket = self.zmq_ctx.socket(zmq.SUB)
-        socket.setsockopt(zmq.SUBSCRIBE, b"")
-        socket.setsockopt(zmq.RCVHWM, 100_000)
-        socket.connect(endpoint)
-        logger.info("rank %d subscribing KV events at %s", rank.index, endpoint)
-        try:
-            while True:
-                frames = await socket.recv_multipart()
-                if len(frames) < 3:
-                    continue
-                try:
-                    batch = msgspec.msgpack.decode(frames[-1])
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("bad KV event payload: %s", exc)
-                    continue
-                if not isinstance(batch, (list, tuple)) or len(batch) < 2:
-                    continue
-                for event in batch[1] or []:
-                    self._handle_event(rank, event)
-                    self.stats["events"] += 1
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("KV event loop for rank %d stopped: %s", rank.index, exc)
-        finally:
-            socket.close(linger=0)
+        while True:
+            socket = self.zmq_ctx.socket(zmq.SUB)
+            try:
+                socket.setsockopt(zmq.SUBSCRIBE, b"")
+                socket.setsockopt(zmq.RCVHWM, 100_000)
+                socket.connect(endpoint)
+                last_seq = None
+                while True:
+                    frames = await socket.recv_multipart()
+                    if len(frames) != 3 or len(frames[1]) != 8:
+                        raise ValueError("invalid KV event frames")
+                    seq = int.from_bytes(frames[1], "big")
+                    if last_seq is not None and seq != last_seq + 1:
+                        rank.reset()
+                        logger.warning("rank %d lost KV event continuity", rank.index)
+                    last_seq = seq
+                    batch = msgspec.msgpack.decode(frames[2])
+                    if not isinstance(batch, (list, tuple)) or len(batch) < 2:
+                        raise ValueError("invalid KV event batch")
+                    for event in batch[1] or []:
+                        self._handle_event(rank, event)
+                        self.stats["events"] += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                rank.reset()
+                logger.warning("rank %d KV subscription failed: %s; reconnecting", rank.index, exc)
+            finally:
+                socket.close(linger=0)
+            await asyncio.sleep(1)
 
     def _handle_event(self, rank: Rank, event: Any) -> None:
         if not isinstance(event, dict):
@@ -496,10 +500,15 @@ class Router:
                                "vllm:num_requests_waiting; load-based avoidance is inactive",
                                rank.index)
             return
+        now = time.monotonic()
+        if load.get("waiting", 0) > 0:
+            rank.consecutive_queued = rank.consecutive_queued + 1 if rank.load_is_fresh(now) else 1
+        else:
+            rank.consecutive_queued = 0
         rank.kv_usage = load.get("kv_usage")
         rank.waiting = int(load["waiting"]) if "waiting" in load else None
         rank.kv_cache_size_tokens = load.get("kv_cache_size_tokens")
-        rank.load_ts = time.monotonic()
+        rank.load_ts = now
 
     # ---- tokenization / routing -----------------------------------------
     def _tokenize_payload(self, body: dict[str, Any]) -> dict[str, Any] | None:
@@ -547,6 +556,8 @@ class Router:
             try:
                 async with self.session.post(rank.url + "/tokenize", json=payload, headers=headers,
                                              timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                    if resp.status == 400:
+                        return None
                     if resp.status != 200:
                         continue
                     data = await resp.json()
@@ -586,6 +597,8 @@ class Router:
     def _choose_cost(self, matched: list[int], prompt_tokens: int) -> int:
         now = time.monotonic()
         candidates = self._candidates()
+        min_active = min(rank.active for rank in candidates)
+        candidates = [rank for rank in candidates if rank.active <= min_active + max(0, self.args.max_skew)]
         best = max(matched) if matched else 0
         # A match can never exceed the prompt; trust the larger of the two.
         total = max(prompt_tokens, best * self.block_size)
@@ -599,7 +612,8 @@ class Router:
 
         choice = min(candidates, key=lambda r: score(r, True))
         if (prompt_tokens > 0 and choice.load_is_fresh(now)
-                and choice.kv_usage is not None and choice.kv_usage >= self.kv_high):
+                and (choice.consecutive_queued >= 2 or
+                     (choice.kv_usage is not None and choice.kv_usage >= self.kv_high))):
             # Charge the full input. Prefix affinity is only an estimate and
             # even reusable blocks need to stay resident during execution.
             alternatives = (
@@ -685,6 +699,7 @@ class Router:
             decision = Decision(0)
         headers = [(k, v) for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP]
         order = [decision.rank] + [r.index for r in self.ranks if r.index != decision.rank]
+        read_only = request.method in {"GET", "HEAD", "OPTIONS"}
         last_error: Exception | None = None
         for idx in order:
             rank = self.ranks[idx]
@@ -695,7 +710,13 @@ class Router:
                 load = _Load(rank, decision.prompt_tokens, decision.uncached_for(idx))
                 try:
                     return await self._forward(request, body, rank, headers, load)
+                except aiohttp.ClientConnectorError as exc:
+                    last_error = exc
+                    break
                 except STALE_CONNECTION_ERRORS as exc:
+                    if not read_only:
+                        logger.warning("upstream rank %d disconnected before headers: %s", idx, exc)
+                        return web.Response(status=502, text="upstream disconnected before response")
                     last_error = exc
                     if attempt == 0:
                         logger.warning("upstream rank %d stale connection (%s); retrying same rank",
@@ -704,6 +725,10 @@ class Router:
                     logger.warning("upstream rank %d failed: %s", idx, exc)
                     break
                 except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    if not read_only:
+                        logger.warning("upstream rank %d failed before headers: %s", idx, exc)
+                        return web.Response(status=504 if isinstance(exc, asyncio.TimeoutError) else 502,
+                                            text="upstream failed before response")
                     last_error = exc
                     logger.warning("upstream rank %d failed: %s", idx, exc)
                     break
@@ -715,14 +740,13 @@ class Router:
                        headers: list[tuple[str, str]], load: _Load) -> web.StreamResponse:
         """Proxy one request.
 
-        Exceptions escape only BEFORE any byte reached the client, which is what
-        makes failing over to another rank safe. Once the response has started,
-        errors end the stream instead of re-running the request elsewhere.
+        After the response starts, errors end the stream locally.
         """
         assert self.session is not None
         url = rank.url + request.rel_url.raw_path_qs
         upstream = await self.session.request(
             request.method, url, headers=headers, data=body if body else None,
+            allow_redirects=request.method in {"GET", "HEAD", "OPTIONS"},
         )
         out = web.StreamResponse(status=upstream.status, reason=upstream.reason)
         for key, value in upstream.headers.items():
@@ -846,8 +870,7 @@ def main() -> int:
                         default=float(os.environ.get("DSV41_ROUTER_LOAD_INTERVAL", "2.0")),
                         help="seconds between /metrics scrapes of each rank (0 disables)")
     parser.add_argument("--max-skew", type=int, default=8,
-                        help="legacy policy: break prefix affinity when one rank has this many "
-                             "more active requests")
+                        help="maximum active-request skew")
     parser.add_argument("--block-size", type=int, default=128,
                         help="KV cache block size; must match vLLM --block-size")
     parser.add_argument("--stats-token", default=None,

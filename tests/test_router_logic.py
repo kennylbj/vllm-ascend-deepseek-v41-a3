@@ -213,11 +213,11 @@ class CostPolicyTest(unittest.TestCase):
         self.router.ranks[1].active = 1
         self.assertEqual(self.router._choose_rank(b"k", [2, 2], self.PROMPT), 1)
 
-    def test_request_count_alone_does_not_override_affinity(self) -> None:
-        """The legacy skew rule is gone: 10 vs 0 active requests is not a reason to
-        recompute a 3-block prefix (the old behaviour is --policy legacy)."""
-        self.router.ranks[0].active = 10
-        self.assertEqual(self.router._choose_rank(b"k", [3, 0], 3 * 128 + 100), 0)
+    def test_cost_skew_limits_hot_prefix(self) -> None:
+        self.router.ranks[0].active = 8
+        self.assertEqual(self.router._choose_rank(b"k", [3, 0], 484), 0)
+        self.router.ranks[0].active += 1
+        self.assertEqual(self.router._choose_rank(b"k", [3, 0], 484), 1)
 
     def test_cold_request_avoids_saturated_rank(self) -> None:
         self.saturate(0)
