@@ -427,7 +427,7 @@ if [ "${1:-}" = "run" ]; then
   exec "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}"
 fi
 
-nohup "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}" > >(trap '' HUP; filter_serve_log > "$LOG_FILE") 2>&1 &
+nohup "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}" > "$LOG_FILE" 2>&1 &
 cpid=$!
 disown 2>/dev/null || true
 echo "$cpid" > "$DSV41_SERVE_PID_FILE"
