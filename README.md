@@ -22,18 +22,18 @@
   [`docs/offline-deployment.md`](docs/offline-deployment.md)。
 - **只清理自己的进程**：服务进程带有 `DSV41_PROC_TAG`，watchdog 重启、`STOP=1`、
   `kill_vllm.sh` 都只处理本部署，不会误杀同机其它 vLLM / NPU 任务。
-- **生产级启动参数**：DP2/TP8、Model Runner V2、DSpark K=5、FULL_DECODE_ONLY
+- **生产级启动参数**：DP4/TP4、HCCL 1024 MB、Model Runner V2、DSpark K=5、FULL_DECODE_ONLY
   37 个 ACL graph 桶、默认 360448 上下文（可调至 1M）、prefix caching、
   `prompt_tokens_details`、Engram CPU offload。
 - **4 个已实测补丁 + 6 个优化 gate**：默认值固化进源码树，规避 spawn worker
   不继承环境变量导致的静默失效。
-- **前缀/ KV 感知路由**：external LB 模式下 DP0/DP1 各自监听独立端口，router 消费
+- **前缀/ KV 感知路由**：external LB 模式下 DP0–DP3 各自监听独立端口，router 消费
   vLLM KV 事件，按最长 token 前缀把相同 system prompt / 长文档粘到同一 rank；
   默认的 `cost` 策略以 token 为单位给各 rank 打分（未命中 prompt + prefill 排队量 +
   KV 饱和罚分），不再只看请求数，`DSV41_ROUTER_POLICY=legacy` 可回退。详见
   [`docs/router.md`](docs/router.md)。
 - **日志分析**：`scripts/analyze_serve_log.py` 从 serve 日志量化输出 tok/s 的停顿占比、
-  两个 rank 的 lockstep 耦合、KV 饱和，用于前后对比（`docs/performance.md` 第 7 节）。
+  各 rank 的吞吐、KV 饱和，用于前后对比（`docs/performance.md` 第 7 节）。
 - **无人值守**：`watchdog.sh` 轮询 `/health`，宽限期 + 自动重启 + 日志轮转。
 - **可观测 / 可验证**：冒烟测试、2K 吞吐压测、8K 推测解码接受率压测。
 
@@ -161,7 +161,7 @@ bash scripts/apply_patches.sh verify
 bash scripts/doctor.sh
 
 # 6) 启动服务（首次约 6 分钟）
-#    默认 external 模式：router 8021 + supervisor 8020 + rank 8022/8023
+#    默认 external 模式：router 8021 + supervisor 8020 + rank 8022–8025
 bash scripts/serve.sh
 STATUS=1 bash scripts/serve.sh
 

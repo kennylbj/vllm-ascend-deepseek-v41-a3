@@ -165,8 +165,7 @@ exec {shlex.quote(sys.executable)} "$@"
         scheduler.write_text("class KVPoolScheduler:\n    def _process_new_request(self, request): pass\n")
 
         env = dict(self.env, DSV41_IN_CONTAINER="1", DSV41_ALLOW_MULTI="1",
-                   DSV41_ROOTFS="/", DSV41_PYTHONHOME=str(self.base), DSV41_CANN_HOME=str(cann),
-                   DSV41_HCCL_BUFFSIZE="768", HCCL_BUFFSIZE="200")
+                   DSV41_ROOTFS="/", DSV41_PYTHONHOME=str(self.base), DSV41_CANN_HOME=str(cann))
         command = ["bash", str(ROOT / "scripts/serve.sh")]
         result = run(command, env)
         self.assertNotEqual(result.returncode, 0)
@@ -182,6 +181,8 @@ exec {shlex.quote(sys.executable)} "$@"
             time.sleep(0.02)
         self.assertTrue(done.exists())
         args = (self.base / "serve.args").read_text().splitlines()
+        self.assertEqual(args[args.index("--data-parallel-size") + 1], "4")
+        self.assertEqual(args[args.index("--tensor-parallel-size") + 1], "4")
         config = json.loads(args[args.index("--kv-transfer-config") + 1])
         self.assertEqual(config, {
             "kv_connector": "AscendStoreConnector", "kv_role": "kv_both",
@@ -194,4 +195,18 @@ exec {shlex.quote(sys.executable)} "$@"
         self.assertEqual(seed, "0")
         self.assertEqual(config_path, str(self.conf / "mmc-local.conf"))
         self.assertIn(str(cann / "lib64"), ld_path.split(":"))
-        self.assertEqual(hccl_buffsize, "768")
+        self.assertEqual(hccl_buffsize, "1024")
+
+        # Explicit deployment settings still override the defaults.
+        done.unlink()
+        overrides = dict(env, DSV41_DP="2", DSV41_TP="8",
+                         DSV41_HCCL_BUFFSIZE="768", HCCL_BUFFSIZE="200")
+        self.assert_ok(run(command, overrides))
+        deadline = time.monotonic() + 5
+        while not done.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(done.exists())
+        args = (self.base / "serve.args").read_text().splitlines()
+        self.assertEqual(args[args.index("--data-parallel-size") + 1], "2")
+        self.assertEqual(args[args.index("--tensor-parallel-size") + 1], "8")
+        self.assertEqual((self.base / "serve.env").read_text().splitlines()[-1], "768")

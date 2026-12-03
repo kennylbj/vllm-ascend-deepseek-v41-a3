@@ -9,7 +9,7 @@
 #
 # The container is an idle shell host (`sleep infinity`, --init). It shares the
 # host's network, IPC and PID namespaces, so:
-#   * ports are plain host ports (8021 router, 8020 supervisor, 8022/8023 ranks)
+#   * ports are plain host ports (8021 router, 8020 supervisor, 8022-8025 ranks)
 #   * host-side tools (watchdog.sh, kill_vllm.sh, doctor.sh) see the container's
 #     processes in /proc under the same PIDs
 # Only the parts that need the image's Python / sources (serve.sh start path,

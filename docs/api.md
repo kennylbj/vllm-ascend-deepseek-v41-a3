@@ -1,8 +1,8 @@
 # API 与客户端接入
 
 服务提供 OpenAI 兼容接口。external 模式（生产默认）下客户端统一访问
-`prefix_router.py`：`0.0.0.0:8021`；router 后面是两个独立 rank
-（`:8022` / `:8023`）。internal 模式下只有一个 ApiServer，同样监听 8021。
+`prefix_router.py`：`0.0.0.0:8021`；router 后面默认是四个独立 rank
+（`:8022`–`:8025`）。internal 模式下只有一个 ApiServer，同样监听 8021。
 
 | 端点 | 说明 |
 |---|---|
@@ -10,7 +10,7 @@
 | `GET /v1/models` | 模型列表 |
 | `POST /v1/chat/completions` | Chat Completions（支持流式、工具调用） |
 | `POST /v1/completions` | 文本补全 |
-| `GET /metrics` | Prometheus 指标（external 模式合并两个 rank，含推测解码接受率） |
+| `GET /metrics` | Prometheus 指标（external 模式合并各 rank，含推测解码接受率） |
 | `GET /router/stats` | external 模式路由统计；配置 key 后需要 Bearer |
 
 鉴权：配置了 `DSV41_API_KEY` 时必须带

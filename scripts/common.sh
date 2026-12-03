@@ -56,8 +56,8 @@ unset _dsv41_cfg _dsv41_env_backup
 : "${DSV41_PORT:=8021}"
 : "${DSV41_HOST:=0.0.0.0}"
 : "${DSV41_SERVED_NAME:=dsv41}"
-: "${DSV41_DP:=2}"
-: "${DSV41_TP:=8}"
+: "${DSV41_DP:=4}"
+: "${DSV41_TP:=4}"
 
 # API key. Accept the legacy name as a fallback but prefer DSV41_API_KEY.
 : "${DSV41_API_KEY-${DSV41_W8A8_API_KEY:-}}"

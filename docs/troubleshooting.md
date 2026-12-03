@@ -44,9 +44,9 @@ tail -n 200 logs/serve_*.log
 | watchdog 反复重启 | 服务确定性启动失败（权重损坏 / 补丁冲突 / 端口占用） | 先 `watchdog.sh stop`，手工 `serve.sh run` 看完整错误 |
 | `/metrics` 里推测解码计数为 0 | 未启用 DSpark / 指标尚未产生 | 确认 `--speculative-config` 与 warm-up 请求 |
 | TTFT 忽高忽低 | prefix cache 命中差异、并发排队 | 统一 prompt/并发后再比较 |
-| `/health` 503，但 8022/8023 各自 200 | router 健康轮询尚未完成 | 等 5 s；看 `logs/router.log` |
+| `/health` 503，但 8022–8025 各自 200 | router 健康轮询尚未完成 | 等 5 s；看 `logs/router.log` |
 | `/router/stats` 401 | stats 默认要求 `DSV41_API_KEY` | 带 `Authorization: Bearer ...` |
-| `cached_prefix_digests=0` | 请求 <128 token / router 刚重启 / 无 KV 事件 | 发 >128 token 请求；确认 5557/5558 |
+| `cached_prefix_digests=0` | 请求 <128 token / router 刚重启 / 无 KV 事件 | 发 >128 token 请求；确认 5557–5560 |
 | 路由长期只打一个 rank | 热前缀；或 `legacy` 策略下 skew 太小 | 默认 `cost` 策略会按 token / KV 负载分流；`legacy` 下调大 `DSV41_ROUTER_MAX_SKEW` |
 | 两 rank 流量不均但健康 | 前缀亲和的正常代价 | 看 `/router/stats` 的 `inflight_tokens` / `kv_usage`；需要纯吞吐可回退 `DSV41_LB_MODE=internal` |
 | 总输出 tok/s 大幅波动、`Running` 不低但 `generation throughput` 只有个位数 | DP+EP lockstep：一个 rank 的长 prefill 分块拖慢两个 rank 的 decode；或一个 rank KV 被打满 | `python3 scripts/analyze_serve_log.py logs/serve_*.log`，对照 `docs/performance.md` 第 7 节 |
@@ -81,7 +81,7 @@ ROUTER_RESTART=1 bash scripts/serve.sh    # 只重启 router，不动 vLLM
 ps -eo pid,ppid,comm,etime | grep -E 'VLLM::|vllm.entrypoints'
 npu-smi info | grep -E 'VLLMWorker|/ 65536'
 ss -ltnp | grep -E ':(8020|8021|8022|8023)'
-grep -E ':15B5|:15B6' /proc/net/tcp   # 5557/5558
+grep -E ':15B[5-8]' /proc/net/tcp   # 5557–5560
 ```
 
 ---

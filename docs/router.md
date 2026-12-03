@@ -1,10 +1,10 @@
 # Prefix / KV-aware router（external LB）
 
-DP2 下两个 EngineCore 的 **KV cache 互相独立**。默认的 `--data-parallel-size 2`
+DP4 下四个 EngineCore 的 **本地 KV cache 互相独立**。默认的 `--data-parallel-size 4`
 由一个 ApiServer 按 inflight / waiting / KV 使用率做负载均衡，同一段前缀可能落到
 不同 rank，prefix cache 只能各自命中，跨 rank 无法复用。
 
-本仓库提供 `scripts/prefix_router.py`：把 DP server 拆成两个独立的 API 端口，
+本仓库提供 `scripts/prefix_router.py`：把 DP server 拆成四个独立的 API 端口，
 由路由器根据每个 rank 的 **KV cache block 事件**把相同前缀的请求粘到同一 rank。
 这是可选的生产路由模式，也是生产配置使用的模式。
 
@@ -12,26 +12,7 @@ DP2 下两个 EngineCore 的 **KV cache 互相独立**。默认的 `--data-paral
 
 ## 1. 拓扑与端口
 
-```
-                         ┌─────────────────────────────────────┐
- client :8021 ──────────▶│ prefix_router.py                    │
- (OpenAI/SSE)            │  /v1/*  /health  /metrics            │
-                         └───────┬─────────────────┬───────────┘
-                                 │ longest prefix  │
-                    ┌────────────▼───┐      ┌──────▼─────────┐
-                    │ APIServer DP0  │      │ APIServer DP1  │
-                    │ :8022          │      │ :8023          │
-                    └───────┬────────┘      └──────┬─────────┘
-                            │ KV events            │ KV events
-                       tcp://*:5557          tcp://*:5558
-                            │                      │
-                    ┌───────▼────────┐      ┌──────▼─────────┐
-                    │ EngineCore DP0 │      │ EngineCore DP1 │
-                    │ TP8 / EP       │      │ TP8 / EP       │
-                    └────────────────┘      └────────────────┘
-
-              DPSupervisor :8020 只提供聚合 /health
-```
+客户端统一访问 router，router 根据 KV 前缀和负载选择 DP0–DP3 的独立 API。每个 rank 使用 TP4。
 
 | 端口 | 进程 | 用途 |
 |---:|---|---|
@@ -39,7 +20,9 @@ DP2 下两个 EngineCore 的 **KV cache 互相独立**。默认的 `--data-paral
 | `8020` | `DP supervisor` | 子 rank 存活聚合，供运维探活 |
 | `8022` | `APIServer DP0` | rank0 OpenAI 兼容 API |
 | `8023` | `APIServer DP1` | rank1 OpenAI 兼容 API |
-| `5557` / `5558` | EngineCore ZMQ PUB | 每个 rank 的 KV cache 事件 |
+| `8024` | `APIServer DP2` | rank2 OpenAI 兼容 API |
+| `8025` | `APIServer DP3` | rank3 OpenAI 兼容 API |
+| `5557`–`5560` | EngineCore ZMQ PUB | 每个 rank 的 KV cache 事件 |
 
 端口均可覆盖：
 
@@ -50,7 +33,7 @@ DSV41_DP_BASE_PORT=8022          # rank0；rankN = base + N
 DSV41_KV_EVENTS_BASE_PORT=5557
 ```
 
-> 单机 2 个 DP rank 时 `--data-parallel-size-local=2`；多机部署需要按节点拆分
+> 单机 4 个 DP rank 时 `--data-parallel-size-local=4`；多机部署需要按节点拆分
 > local size 与 start rank，本仓库当前只验证单机 A3。
 
 ## 2. 启用
@@ -58,8 +41,8 @@ DSV41_KV_EVENTS_BASE_PORT=5557
 ```bash
 # config/dsv41.local.env
 DSV41_LB_MODE=external
-DSV41_DP=2
-DSV41_TP=8
+DSV41_DP=4
+DSV41_TP=4
 DSV41_KV_EVENTS=1
 DSV41_DP_SUPERVISOR_PORT=8020
 DSV41_DP_BASE_PORT=8022
@@ -78,11 +61,11 @@ STATUS=1 bash scripts/serve.sh
 `serve.sh` 会：
 
 1. 用 `--data-parallel-multi-port-external-lb` 启动 DP supervisor；
-2. 子进程自动得到 `--data-parallel-rank 0/1`、端口 `8022/8023`；
+2. 子进程自动得到 `--data-parallel-rank 0`–`3`、端口 `8022`–`8025`；
 3. 给 vLLM 传 `--kv-events-config`；publisher 会按 rank 自动把端口偏移到
-   `5557/5558`；
-4. 启动 router，监听 `DSV41_PORT`，把请求转发到两个 rank；
-5. 健康检查仍以 `http://127.0.0.1:8021/health` 为准。router 在**两个 rank 都
+   `5557`–`5560`；
+4. 启动 router，监听 `DSV41_PORT`，把请求转发到各 rank；
+5. 健康检查仍以 `http://127.0.0.1:8021/health` 为准。router 在**所有 rank 都
    健康**时才返回 200；任一 rank 未就绪时返回 503。
 
 只重启路由器（不动 vLLM，约 1 秒中断）：
@@ -133,7 +116,7 @@ score(rank) = 该 rank 上未命中的 prompt token
 ```
 
 - 前缀命中越长，未命中 token 越少，所以亲和性自然保留；
-- 已排队的 prefill 越多分数越高，一批冷请求会自动摊到两个 rank（router 自己记账，
+- 已排队的 prefill 越多分数越高，一批冷请求会自动摊到各 rank（router 自己记账，
   不依赖抓取延迟）；
 - 饱和判断来自每 `LOAD_INTERVAL` 秒抓取的 rank `/metrics`
   （`vllm:kv_cache_usage_perc`、`vllm:num_requests_waiting`）；数据超过 10 s 视为过期并忽略；
@@ -160,7 +143,7 @@ score(rank) = 该 rank 上未命中的 prompt token
 
 > 这是一个**前缀亲和（prefix-affinity）**路由器，不是全局最优调度器。它能做的是：减少
 > 重复 prefill、避免某个 rank KV 打满。它**不能**消除 DP+EP 的 lockstep 停顿（一个 rank 的
-> 长 prefill 会拖慢两个 rank 的 decode），那部分见 `docs/performance.md`。
+> 长 prefill 会拖慢其他 rank 的 decode），那部分见 `docs/performance.md`。
 
 ### 3.3 KV 事件的边界情况
 
@@ -181,7 +164,7 @@ score(rank) = 该 rank 上未命中的 prompt token
 ## 4. 观测
 
 ```bash
-# 健康（两个 rank 都健康才 200）
+# 健康（所有 rank 都健康才 200）
 curl --noproxy '*' http://127.0.0.1:8021/health
 
 # 路由统计；配置了 API key 后必须带 Bearer
@@ -189,7 +172,7 @@ curl --noproxy '*' http://127.0.0.1:8021/router/stats \
   -H "Authorization: Bearer $DSV41_API_KEY"
 ```
 
-返回示例（数值仅为示意）：
+返回示例（以两个 rank 为例，数值仅为示意）：
 
 ```json
 {
@@ -223,11 +206,11 @@ curl --noproxy '*' http://127.0.0.1:8021/router/stats \
 - `digest_evicted` / `digest_resets`：digest 表被安全上限淘汰的条数 / vLLM 清空前缀缓存的次数；
 - `events`：消费的 KV 事件条数。
 
-`GET /metrics` 合并两个 rank 的 Prometheus 文本并去重 HELP/TYPE。已有 `engine`
+`GET /metrics` 合并各 rank 的 Prometheus 文本并去重 HELP/TYPE。已有 `engine`
 标签的样本保持原样。HTTP、进程、Python 和 tool parser 等无 `engine` 标签的样本
-带来源标签 `dsv41_rank="0"` 或 `dsv41_rank="1"`。查询时按 `dsv41_rank` 区分来源，
-跨 rank 汇总时按指标语义聚合，例如先对计数器求速率再求和。单侧抓取失败时仍返回
-另一侧，两侧都失败时返回 503。也可直接抓取 `:8022/metrics` 和 `:8023/metrics`。
+带来源标签 `dsv41_rank="0"` 至 `dsv41_rank="3"`。查询时按 `dsv41_rank` 区分来源，
+跨 rank 汇总时按指标语义聚合，例如先对计数器求速率再求和。部分抓取失败时仍返回
+成功的 rank，全部失败时返回 503。也可直接抓取各 rank 的 `/metrics`。
 
 发布路由代码前先摘流并排空请求，然后运行 `make router-restart`。回滚时恢复上一版
 路由文件并通过同一入口重启。路由重启后由新 KV 事件重新建立本地亲和索引。
@@ -236,11 +219,11 @@ curl --noproxy '*' http://127.0.0.1:8021/router/stats \
 
 | 症状 | 原因 | 处理 |
 |---|---|---|
-| `/health` 503，但两个 rank `/health` 200 | router 尚未收到健康轮询结果 | 等 5 s；检查 `logs/router.log` |
+| `/health` 503，但所有 rank `/health` 200 | router 尚未收到健康轮询结果 | 等 5 s；检查 `logs/router.log` |
 | `/health` 503，某个 rank 不健康 | 子 rank 启动失败 / 崩溃 | 看 `logs/serve_*.log`；watchdog 会整栈重启 |
 | `/router/stats` 401 | 已启用 stats token | 带 `Authorization: Bearer $DSV41_API_KEY` |
-| 路由全部 fallback、`cached_prefix_digests=0` | 没有 KV 事件 / prompt < 128 token / router 刚重启 | 发一个 >128 token 的请求；检查 5557/5558 |
-| 端口 5557/5558 看不到 | 本机 `ss` 在某些 netns 下漏报 ZMQ | `grep -E ':15B5\\|:15B6' /proc/net/tcp`（5557/5558 十六进制） |
+| 路由全部 fallback、`cached_prefix_digests=0` | 没有 KV 事件 / prompt < 128 token / router 刚重启 | 发一个 >128 token 的请求；检查 5557–5560 |
+| 端口 5557–5560 看不到 | 本机 `ss` 在某些 netns 下漏报 ZMQ | `grep -E ':15B[5-8]' /proc/net/tcp`（5557–5560 十六进制） |
 | 一个 rank KV 长期 >90% 且有排队，另一个很空 | 请求数均衡看不到 token / KV 负载 | 用 `cost`（默认）；看 `/router/stats` 的 `kv_usage` / `waiting` / `spills` / `sat_avoid`；调 `DSV41_ROUTER_SAT_PENALTY`、`DSV41_ROUTER_KV_HIGH` |
 | `kv_usage` / `waiting` 一直是 `null` | `/metrics` 没抓到或指标名不符 | `curl :8022/metrics` 看是否含 `vllm:kv_cache_usage_perc` 与 `vllm:num_requests_waiting`；`router.log` 有 warning |
 | `router.log` 出现 `stale connection ... retrying same rank` | 复用了被 uvicorn（5 s）关掉的 keep-alive 连接 | 已用 4 s keep-alive + 同 rank 重试，偶发无需处理 |
@@ -248,7 +231,7 @@ curl --noproxy '*' http://127.0.0.1:8021/router/stats \
 | 想完全回退到 vLLM 内置 DP 均衡 | 不需要前缀亲和 | `DSV41_LB_MODE=internal` + `STOP=1 bash scripts/serve.sh` 后重启 |
 
 router 只做转发，不修改返回体；上游 401/404/429 等状态码和 SSE 流会原样透传。
-API key 仍由两个 rank 的 `--api-key` 校验，router 会把客户端的 `Authorization`
+API key 仍由各 rank 的 `--api-key` 校验，router 会把客户端的 `Authorization`
 头转发给 `/tokenize` 与推理接口。
 
 ## 6. 安全说明

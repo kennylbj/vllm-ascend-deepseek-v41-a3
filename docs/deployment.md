@@ -17,7 +17,7 @@
 | NPU | 8×910C（16 die），驱动可用 | `npu-smi info` |
 | 权限 | root（或可访问 NPU 设备与 rootfs 目录） | `id -u` |
 | 磁盘 | 权重 ≈ 728 GB；rootfs ≈ 21 GB（外加 25 GB 临时空间） | `df -h /cache /models` |
-| 端口 | 8021/8020/8022/8023（external 模式）+ 5557/5558 未被占用 | `ss -ltnp \| grep -E ':(8020\|8021\|8022\|8023\|5557\|5558)'` |
+| 端口 | 8020–8025（external 模式）+ 5557–5560 未被占用 | `ss -ltnp \| grep -E ':(802[0-5]\|555[7-9]\|5560)'` |
 | 内存 | 建议 ≥ 1 TB（Engram CPU offload + 权重页缓存） | `free -g` |
 
 启动前确认没有其它 vLLM 占用 NPU：
@@ -174,15 +174,15 @@ API key、磁盘与代理环境。失败项会给出对应修复入口；建议�
 
 | 参数 | 值 | 作用 |
 |---|---|---|
-| `--data-parallel-size` | 2 | 16 die = DP2 × TP8 |
-| `--tensor-parallel-size` | 8 | 每 DP rank 8 die |
+| `--data-parallel-size` | 4 | 16 die = DP4 × TP4 |
+| `--tensor-parallel-size` | 4 | 每 DP rank 4 die |
 | `--enable-expert-parallel` | on | 384 routed experts 分布在 16 die |
 | `--max-model-len` | 360448（`DSV41_MAX_MODEL_LEN`，= 2816 × 128） | 默认上下文；1048576（1M）在 16384 批次下 KV cache 约 6.7 GiB/die（实测） |
 | `--enable-prompt-tokens-details` | on | `usage.prompt_tokens_details.cached_tokens`（`DSV41_ENABLE_PROMPT_TOKENS_DETAILS=0` 关闭） |
 | `--max-num-seqs` | 32 | 与图捕获桶上限对齐 |
 | `--max-num-batched-tokens` | 4096（`DSV41_MAX_NUM_BATCHED_TOKENS`） | prefill 分块大小；越大 prefill 越快但 DP lockstep 下 decode 停顿越长（16384 时单步约 2.5 s）。基准数据在 16384 下采集；32768 放不进 1M 上下文预算 |
-| `--data-parallel-multi-port-external-lb` | on | external 模式：supervisor 8020 + rank 8022/8023 |
-| `--kv-events-config` | ZMQ, `tcp://*:5557` | publisher 按 DP rank 自动偏移到 5557/5558 |
+| `--data-parallel-multi-port-external-lb` | on | external 模式：supervisor 8020 + rank 8022–8025 |
+| `--kv-events-config` | ZMQ, `tcp://*:5557` | publisher 按 DP rank 自动偏移到 5557–5560 |
 | `--block-size` | 128 | V4.1 混合注意力要求；16 会导致输出乱码 |
 | `--quantization` | ascend | W8A8_DYNAMIC |
 | `--tokenizer-mode` | deepseek_v41 | V4.1 tokenizer |
@@ -193,7 +193,7 @@ API key、磁盘与代理环境。失败项会给出对应修复入口；建议�
 | `--additional-config` | CPU binding / 共享专家多流 / 关 npugraph_ex | 见下 |
 | `VLLM_USE_V2_MODEL_RUNNER` | 1 | Model Runner V2 |
 | `HCCL_OP_EXPANSION_MODE` | AIV | 集合通信展开从 HOST 下沉到 Vector Core |
-| `HCCL_BUFFSIZE` | 512 | HCCL 缓冲 |
+| `HCCL_BUFFSIZE` | 1024 | HCCL 缓冲（MB） |
 | `LD_PRELOAD` | libjemalloc.so.2 | 降低长 decode 的分配器争用 |
 
 完整默认值与覆盖方式见 `scripts/serve.sh` 顶部与 `config/dsv41.env.example`。
@@ -229,8 +229,8 @@ STATUS=1 bash scripts/serve.sh
 tail -f logs/serve_*.log
 ```
 
-external 模式下会同时启动 `prefix_router.py`（8021）、DP supervisor（8020）和两个
-rank API（8022/8023）。就绪判定仍以 router 的 `/health` 为准；router 只有在两个
+external 模式下会同时启动 `prefix_router.py`（8021）、DP supervisor（8020）和四个
+rank API（8022–8025）。就绪判定仍以 router 的 `/health` 为准；router 只有在所有
 rank 都健康时才返回 200（不需要 API key）：
 
 ```bash
@@ -268,7 +268,7 @@ python3 tests/smoke_test.py
 pip install aiohttp
 python3 scripts/bench_2k.py
 python3 scripts/bench_8k.py
-# DP2 双前缀并发（router 前缀亲和下更接近整机上限）
+# 双前缀并发（历史 DP2 压测口径；DP4 整机压测需更多独立前缀）
 python3 scripts/bench_dual.py --concurrency 2,4,8,16,32
 ```
 

@@ -42,14 +42,14 @@ watchdog.sh / kill_vllm.sh / doctor.sh      sleep infinity（--init）
         │  读 /proc、curl /health                 ▲
         │  （共享 PID 命名空间）                  │ docker exec
 serve.sh ──(DSV41_RUNTIME=docker)──────────────▶ serve.sh（容器内重新执行）
-apply_patches.sh ──────────────────────────────▶   ├─ vLLM supervisor + 2×TP8 workers
+apply_patches.sh ──────────────────────────────▶   ├─ vLLM supervisor + 4×TP4 workers
 container.sh up/exec/shell/down                    └─ prefix_router.py
 ```
 
 关键设计：
 
 - 容器使用 `--net=host --ipc=host --pid=host --privileged`。端口就是宿主端口
-  （router 8021、supervisor 8020、rank 8022/8023、KV 事件 5557/5558）。
+  （router 8021、supervisor 8020、rank 8022–8025、KV 事件 5557–5560）。
 - 因为共享 PID 命名空间，宿主上的 watchdog / kill_vllm / doctor 直接能看到容器里的
   进程（同样的 PID），所以这些控制脚本**不需要**进容器。只有需要镜像 Python / 源码的
   部分（`serve.sh` 启动路径、`apply_patches.sh`）会自动 `docker exec` 进容器。
@@ -112,7 +112,9 @@ vi config/dsv41.local.env
 | `DSV41_MAX_MODEL_LEN` | `360448` | 默认上下文长度，见第 10 节 |
 | `DSV41_GPU_MEM_UTIL` | `0.92` | 每个 die 需要的空闲 HBM 占比 |
 | `DSV41_KV_OFFLOAD` | `1` | Docker 预设启用 Memcache DRAM KV offload |
-| `DSV41_KV_DRAM_GIB_PER_WORKER` | `8` | DP2/TP8 共 128 GiB，见第 10 节的内存预算 |
+| `DSV41_DP` / `DSV41_TP` | `4` / `4` | DP4/TP4，共 16 die |
+| `DSV41_HCCL_BUFFSIZE` | `1024` | HCCL 缓冲（MB） |
+| `DSV41_KV_DRAM_GIB_PER_WORKER` | `8` | DP4/TP4 共 128 GiB，见第 10 节的内存预算 |
 | `DSV41_DOCKER_PRIVILEGED` | `1` | `--privileged`；设 0 退回显式 `--device` + 放宽 seccomp（备用，未充分实测） |
 | `DSV41_CLEAN_ALL_VLLM` | `0` | 保持 0：只清理本部署进程 |
 
@@ -183,17 +185,17 @@ docker 运行时会检查：docker daemon、镜像、容器、容器内 Python/C
 
 ```bash
 npu-smi info | grep -E 'HBM|/ 65536'     # 每个 die 的 HBM-Usage 应降到几 GB
-ss -ltn | grep -E ':(8020|8021|8022|8023|5557|5558)\b' || echo "ports free"
+ss -ltn | grep -E ':(802[0-5]|555[7-9]|5560)\b' || echo "ports free"
 ```
 
 同机还保留其它小模型时：
 
-- 本服务需要 16 个 die 全部参与（DP2 × TP8）；每个 die 需要至少
+- 本服务需要 16 个 die 全部参与（DP4 × TP4）；每个 die 需要至少
   `DSV41_GPU_MEM_UTIL × 总 HBM` 的**空闲**显存，否则报
   `Free memory on device … less than desired GPU memory utilization`。
   小模型占得少时，可适当调低 `DSV41_GPU_MEM_UTIL`（如 0.85）为它们留出空间；这会改变 KV cache
   容量，需要重新观察启动日志。
-- 端口 8020–8023、5557、5558 不能被占用；与旧模型冲突时改 `DSV41_PORT` 系列变量。
+- 端口 8020–8025、5557–5560 不能被占用；与旧模型冲突时改 `DSV41_PORT` 系列变量。
 - 本项目的清理动作**只**处理自己的进程（见第 9 节），不会终止小模型。
 
 ---
@@ -229,7 +231,7 @@ curl --noproxy '*' -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8021/hea
 curl --noproxy '*' -s http://127.0.0.1:8021/v1/models -H "Authorization: Bearer $DSV41_API_KEY"
 ```
 
-router 只有两个 rank 都健康才返回 200。
+router 只有所有 rank 都健康才返回 200。
 
 ### Gate 3：功能验证
 
@@ -333,7 +335,7 @@ router，以及带这个标记的进程：
 | `--max-model-len` | **360448** | `DSV41_MAX_MODEL_LEN`（= 2816 × 128，与 `--block-size 128` 对齐）。比 1M 更宽松的 KV 预算；改动会进入编译缓存 key，**首次启动需要冷启动**。需要 1M 时设 `1048576`。 |
 | `--enable-prompt-tokens-details` | **on** | `DSV41_ENABLE_PROMPT_TOKENS_DETAILS=1`；响应 `usage.prompt_tokens_details.cached_tokens`。流式请求需 `stream_options.include_usage`。 |
 | 离线环境变量 | on | `DSV41_OFFLINE=1`：`HF_HUB_OFFLINE`、`TRANSFORMERS_OFFLINE`、`HF_DATASETS_OFFLINE`、`VLLM_NO_USAGE_STATS`、`DO_NOT_TRACK`，避免启动时探测外网超时 |
-| 其余 | 同 [`deployment.md`](deployment.md) 第 6 节 | DP2/TP8、V2 runner、DSpark K=5、FULL_DECODE_ONLY 37 桶、prefix caching、Engram CPU offload、`--block-size 128` 等 |
+| 其余 | 同 [`deployment.md`](deployment.md) 第 6 节 | DP4/TP4、V2 runner、DSpark K=5、FULL_DECODE_ONLY 37 桶、prefix caching、Engram CPU offload、`--block-size 128` 等 |
 
 文档里的吞吐 / 显存实测数据都是在 1M 上下文下采集的；360448 下未重新采集，实际 KV 容量
 以启动日志为准。自行调整长度时建议取 128 的整数倍（与 block size 对齐）。
@@ -367,7 +369,7 @@ DRAM 加载 KV，执行中的请求仍需要 NPU KV 空间。
    若启动失败，查看 `docker logs dsv41-mmc-meta` 和启动器日志。
 
 **实机验收。** 在隔离测试环境临时设置 `VLLM_SERVER_DEV_MODE=1` 并将服务绑定到 loopback。
-直连一个 DP 端口（默认 external LB 下为 8022 或 8023），发送固定的约 90k token 前缀，
+直连一个 DP 端口（默认 external LB 下为 8022–8025），发送固定的约 90k token 前缀，
 等请求和池写入完成后执行
 `curl --noproxy '*' -fsS -X POST 'http://127.0.0.1:8022/reset_prefix_cache?reset_external=false'`。
 确认返回 `{"success":true}` 后向同一 DP 端口重发请求。检查
@@ -389,10 +391,11 @@ DRAM 加载 KV，执行中的请求仍需要 NPU KV 空间。
 
 ### 已有 rc2 A3 节点升级
 
-保留现有生产模型、DP/TP、端口及 Memcache 配置。W4A8 DP4/TP4
+保留现有生产模型、端口及 Memcache 配置。W4A8 DP4/TP4
 生产节点继续使用每 worker 16 GiB DRAM（256 GiB 总计）。
-备份 `config/dsv41.local.env`，将其中显式配置的
-`DSV41_HCCL_BUFFSIZE` 改为 512。无需重新下载 rc2 镜像或权重。
+备份 `config/dsv41.local.env`，将其中显式配置的 `DSV41_DP`、`DSV41_TP`
+均改为 4，`DSV41_HCCL_BUFFSIZE` 改为 1024，以采用新的默认值。
+无需重新下载 rc2 镜像或权重。
 
 维护窗口内停止 watchdog 和服务，更新项目源码后重新创建运行容器，
 使新的 0103 KV lookup 补丁与现有补丁序列一起应用到干净的源码基线。
@@ -436,7 +439,7 @@ bash scripts/container.sh status
 | 探针 `ImportError` / `libXXX.so: cannot open` | 驱动库未挂载或环境缺失 | `container.sh shell` 后 `ldd` 对应库；确认挂载；必要时 `DSV41_CONTAINER_SOURCE_ENV=1`（按镜像入口脚本 source `set_env.sh` 链）后重试 |
 | 探针 `npu_count` < 16 | 设备未进容器 | `ls /dev/davinci*`（应 16 个 + manager）；确认 `DSV41_DOCKER_PRIVILEGED=1` 且已 `recreate` |
 | `Free memory on device … less than desired …` | 这些 die 的 HBM 被其它进程占用 | 停掉占用者，或调低 `DSV41_GPU_MEM_UTIL` |
-| `Address already in use` | 8020–8023 / 5557 / 5558 被占用 | 释放端口或改端口配置 |
+| `Address already in use` | 8020–8025 / 5557–5560 被占用 | 释放端口或改端口配置 |
 | 启动阶段长时间无输出、疑似访问外网 | 离线变量没生效 | 日志里确认 `offline=1`；`DSV41_OFFLINE=1` |
 | 启动报 `max_model_len` / block 相关错误 | 长度超出 KV 预算或未与 block 对齐 | 确认长度是 128 的整数倍（默认 360448 = 2816 × 128）；或调小 / 回到 `1048576` 后看日志里的 KV 容量 |
 | `serve.sh` 报 `容器 dsv41 未运行` | 容器停了 | `bash scripts/container.sh up` |

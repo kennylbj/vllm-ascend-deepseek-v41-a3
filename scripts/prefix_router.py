@@ -3,8 +3,7 @@
 
 Architecture
 ------------
-    client -> this router (:8021) -> vLLM API rank0 (:8022)
-                                   -> vLLM API rank1 (:8023)
+    client -> this router (:8021) -> vLLM API ranks 0-3 (:8022-8025)
 
 Each vLLM rank publishes KV cache events over ZMQ. The router tracks the
 sequence of prefix blocks cached by each rank and scores every rank for each
@@ -37,8 +36,12 @@ Usage:
         --listen 8021 \
         --upstream http://127.0.0.1:8022 \
         --upstream http://127.0.0.1:8023 \
+        --upstream http://127.0.0.1:8024 \
+        --upstream http://127.0.0.1:8025 \
         --kv-events tcp://127.0.0.1:5557 \
         --kv-events tcp://127.0.0.1:5558 \
+        --kv-events tcp://127.0.0.1:5559 \
+        --kv-events tcp://127.0.0.1:5560 \
         --model dsv41
 """
 

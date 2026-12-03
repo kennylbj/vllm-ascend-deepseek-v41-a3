@@ -4,7 +4,7 @@
 #
 # Production configuration baked in:
 #   * vLLM Ascend v0.30.0rc2 (DSV41_RUNTIME=native rootfs, or =docker container)
-#   * DP2 / TP8 on one 8-card A3 node (16 dies), expert parallel
+#   * DP4 / TP4 on one 8-card A3 node (16 dies), expert parallel
 #   * Model Runner V2 + DSpark speculative decoding (K=5)
 #   * FULL_DECODE_ONLY ACL graph with 6N-sized buckets
 #   * 360448-token context (DSV41_MAX_MODEL_LEN), prefix caching,
@@ -31,7 +31,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # ---- tunables (override via environment or config/*.env) --------------------
 : "${DSV41_MAX_MODEL_LEN:=360448}"                # 2816 x 128 (block-aligned)
-: "${DSV41_MAX_NUM_BATCHED_TOKENS:=4096}"        # DP2+EP lockstep: smaller prefill chunk = shorter decode stall
+: "${DSV41_MAX_NUM_BATCHED_TOKENS:=4096}"        # DP+EP lockstep: smaller prefill chunk = shorter decode stall
 : "${DSV41_MAX_NUM_SEQS:=32}"
 : "${DSV41_GPU_MEM_UTIL:=0.92}"
 : "${DSV41_BLOCK_SIZE:=128}"
@@ -44,7 +44,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_SAFETENSORS_LOAD_STRATEGY:=lazy}"
 : "${DSV41_LOADER_THREADS:=128}"
 : "${DSV41_ENGINE_READY_TIMEOUT_S:=36000}"
-: "${DSV41_HCCL_BUFFSIZE:=${HCCL_BUFFSIZE:-512}}"
+: "${DSV41_HCCL_BUFFSIZE:=${HCCL_BUFFSIZE:-1024}}"
 : "${DSV41_HCCL_OP_EXPANSION_MODE:=AIV}"
 : "${DSV41_TOKENIZER_MODE:=deepseek_v41}"
 : "${DSV41_REASONING_PARSER:=deepseek_v41}"

@@ -4,40 +4,23 @@
 
 生产默认使用 external LB + prefix router（`DSV41_LB_MODE=external`）：
 
-```
-                         ┌─────────────────────────────────────┐
- OpenAI 兼容客户端 ──────▶│ prefix_router.py (0.0.0.0:8021)     │
- (HTTP / SSE)             │  longest-prefix + least-active      │
-                         └───────┬─────────────────┬───────────┘
-                                 │                 │
-                    ┌────────────▼───┐      ┌──────▼─────────┐
-                    │ APIServer DP0  │      │ APIServer DP1  │
-                    │ 0.0.0.0:8022   │      │ 0.0.0.0:8023   │
-                    └───────┬────────┘      └──────┬─────────┘
-                            │ KV events            │ KV events
-                       tcp://*:5557          tcp://*:5558
-                            │                      │
-                    ┌───────▼────────┐      ┌──────▼─────────┐
-                    │ EngineCore DP0 │      │ EngineCore DP1 │
-                    │ TP8 / EP       │      │ TP8 / EP       │
-                    └───────┬────────┘      └──────┬─────────┘
-                            │                      │
-        ┌───────────────────┴───┐      ┌───────────┴───────────┐
-        ▼        ▼        ▼      ▼      ▼        ▼        ▼      ▼
-     Worker   Worker  Worker  Worker Worker  Worker  Worker  Worker
-     DP0TP0   DP0TP1  ...     DP0TP7 DP1TP0  DP1TP1  ...     DP1TP7
-        │                                                       │
-        └──────────────── 16 × Ascend 910C die ─────────────────┘
-```
+客户端经 `prefix_router.py`（`:8021`）访问以下四个 rank：
 
-`DPSupervisor` 监听 `:8020`，仅聚合两个子 rank 的 `/health`。
+| DP rank | API 端口 | KV 事件端口 | NPU worker |
+|---|---:|---:|---|
+| DP0 | 8022 | 5557 | TP0–TP3 |
+| DP1 | 8023 | 5558 | TP0–TP3 |
+| DP2 | 8024 | 5559 | TP0–TP3 |
+| DP3 | 8025 | 5560 | TP0–TP3 |
+
+`DPSupervisor` 监听 `:8020`，仅聚合各子 rank 的 `/health`。
 `DSV41_LB_MODE=internal` 时回退到单端口 8021 + vLLM 内置 DP 负载均衡，
-拓扑为“客户端 → 一个 ApiServer → 两个 EngineCore”；两种模式共用同一套
+拓扑为“客户端 → 一个 ApiServer → 四个 EngineCore”；两种模式共用同一套
 rootfs、补丁和启动参数，只改变 DP 的端口布局。
 
-- **DP2 × TP8** 正好用满 16 个 die（8 张 910C，每张 2 die）。
+- **DP4 × TP4** 正好用满 16 个 die（8 张 910C，每张 2 die）。
 - `--enable-expert-parallel`：384 个 routed experts 按全局 EP 组切分。
-- external 模式：router 按 KV 前缀亲和选择 rank0/rank1，再转发到独立 ApiServer；
+- external 模式：router 按 KV 前缀亲和与负载选择 rank，再转发到独立 ApiServer；
 - internal 模式：ApiServer 内部的 DP 协调器按 inflight/waiting/KV 使用率分发。
 - 所有 NPU worker 的进程名以 `VLLM::` 开头，这是清理脚本的可靠匹配依据
   （`pgrep -f` 会误匹配 shell 自身命令行，不能用于杀进程）。
@@ -86,9 +69,9 @@ native 运行时：
 ## 3. 请求链路
 
 1. 客户端 POST `/v1/chat/completions` 到 router `:8021`；
-2. router 调 `/tokenize` 取 prompt token，计算 128-token 前缀指纹链；按两个 rank
-   的 KV 事件选择最长命中者，平局选 active 更少者；无命中则走 sticky/最少 active；
-3. 请求转发到 rank 的独立 ApiServer `:8022` 或 `:8023`；
+2. router 调 `/tokenize` 取 prompt token，计算 128-token 前缀指纹链；根据各 rank
+   的 KV 事件和负载评分选择目标 rank；
+3. 请求转发到 rank 的独立 ApiServer `:8022`–`:8025`；
 4. ApiServer 做 reasoning parser / tool parser；
 5. 调度器按 prefix cache 命中与 KV 块分配决定 batch；
 6. EngineCore 执行 `execute_model`，通过 HCCL 在 TP/EP 组内通信；
@@ -105,8 +88,8 @@ decode 阶段命中 `FULL_DECODE_ONLY` ACL graph；prefill 走 eager/编译混�
 |---|---|---|
 | 客户端 / router 端口 | 8021 | `DSV41_PORT` |
 | DP supervisor 端口 | 8020 | `DSV41_DP_SUPERVISOR_PORT` |
-| rank0 / rank1 API 端口 | 8022 / 8023 | `DSV41_DP_BASE_PORT` |
-| KV 事件 ZMQ 端口 | 5557 / 5558 | `DSV41_KV_EVENTS_BASE_PORT` |
+| rank0–rank3 API 端口 | 8022–8025 | `DSV41_DP_BASE_PORT` |
+| KV 事件 ZMQ 端口 | 5557–5560 | `DSV41_KV_EVENTS_BASE_PORT` |
 | ApiServer 鉴权 | `--api-key` | `DSV41_API_KEY` |
 | 服务 PID（supervisor） | `/tmp/dsv41_serve.pid` | `DSV41_SERVE_PID_FILE` |
 | router PID | `/tmp/dsv41_router.pid` | `DSV41_ROUTER_PID_FILE` |
