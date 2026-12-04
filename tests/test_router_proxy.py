@@ -39,6 +39,7 @@ class FakeRank:
         self.extra_metrics = ""
         self.metrics_status = 200
         self.completions = 0
+        self.tokenize_bodies: list = []
         self.first_token_delay = 0.0
         self.close_next = 0          # drop the connection before answering, N times
         self.midstream_close = False  # send one chunk, then drop the connection
@@ -51,6 +52,7 @@ class FakeRank:
         app.router.add_get("/metrics", self._metrics)
         app.router.add_post("/tokenize", self._tokenize)
         app.router.add_post("/v1/completions", self._completions)
+        app.router.add_post("/v1/chat/completions", self._completions)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -74,6 +76,7 @@ class FakeRank:
                             content_type="text/plain")
 
     async def _tokenize(self, request):
+        self.tokenize_bodies.append(await request.json())
         return web.json_response({"tokens": list(range(self.tokens)), "count": self.tokens})
 
     async def _completions(self, request):
@@ -351,6 +354,21 @@ class ProxyTest(unittest.TestCase):
                                   for r in st["ranks"]], [(0, 0, 0), (0, 0, 0)])
         run(go())
 
+    def test_chat_reasoning_effort_is_sent_to_tokenize(self) -> None:
+        async def go() -> None:
+            ranks = [FakeRank(), FakeRank()]
+            body = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": "low", "stream": True}
+            async with Harness(ranks) as h:
+                async with aiohttp.ClientSession() as s:
+                    async with s.post(h.base + "/v1/chat/completions", json=body) as resp:
+                        self.assertEqual(resp.status, 200)
+                        await resp.read()
+            sent = ranks[0].tokenize_bodies + ranks[1].tokenize_bodies
+            self.assertEqual([b["chat_template_kwargs"] for b in sent],
+                             [{"reasoning_effort": "low", "enable_thinking": True}])
+        run(go())
+
     def test_stats_expose_new_fields(self) -> None:
         async def go() -> None:
             async with Harness([FakeRank(), FakeRank()]) as h:
@@ -359,7 +377,7 @@ class ProxyTest(unittest.TestCase):
                             "requests", "affinity_hits", "fallback", "events"):
                     self.assertIn(key, st)
                 for key in ("inflight_tokens", "pending_prefill", "kv_usage", "waiting",
-                            "cached_prefix_digests"):
+                            "cached_prefix_digests", "full_groups", "window_groups"):
                     self.assertIn(key, st["ranks"][0])
         run(go())
 

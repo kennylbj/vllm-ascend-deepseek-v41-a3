@@ -122,6 +122,32 @@ def prefix_digests(tokens: list[int], block_size: int = BLOCK_SIZE) -> list[byte
     return out
 
 
+def window_blocks(sliding_window: Any, block_size: int) -> int | None:
+    """Trailing blocks a KV cache group needs for a prefix hit.
+
+    None means the group has no sliding window and needs the whole prefix.
+    Otherwise this is vLLM's ``cdiv(window_size - 1, block_size)``.
+    """
+    if not sliding_window:
+        return None
+    return max(1, (int(sliding_window) - 1 + block_size - 1) // block_size)
+
+
+def window_hit(held: dict[bytes, int], digests: list[bytes], limit: int,
+               need: int, mask: int) -> int:
+    """Longest length <= limit whose last ``need`` blocks (all of them, if the
+    length is shorter) are held by every group in ``mask``."""
+    run = 0
+    for i in range(limit - 1, -1, -1):
+        if held.get(digests[i], 0) & mask == mask:
+            run += 1
+            if run == need:
+                return i + need
+        else:
+            run = 0
+    return run
+
+
 def parse_load_metrics(text: str) -> dict[str, float]:
     """Pull KV usage, capacity, queue depth and running count from Prometheus text.
 
@@ -189,32 +215,84 @@ class Rank:
     kv_cache_size_tokens: float | None = None
     load_ts: float = 0.0
     consecutive_queued: int = 0
-    # Insertion-ordered set of live prefix digests (dict preserves order).
-    digests: dict[bytes, None] = field(default_factory=dict)
-    digest_counts: dict[bytes, int] = field(default_factory=dict)
+    # Live prefix digest -> bit mask of the KV cache groups holding it.
+    # Insertion-ordered (dict preserves order).
+    digests: dict[bytes, int] = field(default_factory=dict)
+    # digest -> {group bit: live block references}
+    digest_counts: dict[bytes, dict[int, int]] = field(default_factory=dict)
     # (cache group, external block hash) -> (digest, live block references).
     block_refs: dict[tuple[int | None, bytes | int], tuple[bytes, int]] = field(default_factory=dict)
+    # KV cache groups seen in events -> trailing blocks a hit needs from that
+    # group, or None if it needs the whole prefix.
+    groups: dict[int | None, int | None] = field(default_factory=dict)
+    full_mask: int = 0                                           # groups needing the whole prefix
+    window_masks: dict[int, int] = field(default_factory=dict)   # blocks needed -> groups
     evicted: int = 0   # digests dropped by the MAX_DIGESTS safety bound
     resets: int = 0    # AllBlocksCleared events (vLLM reset its prefix cache)
 
-    def add_digest(self, digest: bytes) -> None:
-        # The same block hash is published once per KV-cache group. Count
-        # references so BlockRemoved for one group does not hide the prefix
-        # while other groups still hold it.
-        self.digest_counts[digest] = self.digest_counts.get(digest, 0) + 1
-        if digest in self.digests:
+    @staticmethod
+    def group_bit(group: int | None) -> int:
+        return 1 if group is None else 2 << group
+
+    def register_group(self, group: int | None, need: int | None = None) -> None:
+        """Record what a prefix hit needs from a KV cache group."""
+        if group in self.groups and self.groups[group] == need:
             return
-        self.digests[digest] = None
-        if len(self.digests) > MAX_DIGESTS:
+        self.groups[group] = need
+        self.full_mask = 0
+        self.window_masks = {}
+        for known, blocks in self.groups.items():
+            if blocks is None:
+                self.full_mask |= self.group_bit(known)
+            else:
+                self.window_masks[blocks] = self.window_masks.get(blocks, 0) | self.group_bit(known)
+
+    def add_digest(self, digest: bytes, group: int | None = None) -> None:
+        # The same block is published once per KV cache group, and may be held
+        # several times within one. Count references per group.
+        if group not in self.groups:
+            self.register_group(group)
+        bit = self.group_bit(group)
+        counts = self.digest_counts.setdefault(digest, {})
+        counts[bit] = counts.get(bit, 0) + 1
+        new = digest not in self.digests
+        self.digests[digest] = self.digests.get(digest, 0) | bit
+        if new and len(self.digests) > MAX_DIGESTS:
             self._evict_oldest()
 
-    def remove_digest(self, digest: bytes, count: int = 1) -> None:
-        remaining = self.digest_counts.get(digest, 0) - count
-        if remaining > 0:
-            self.digest_counts[digest] = remaining
+    def remove_digest(self, digest: bytes, count: int = 1, group: int | None = None) -> None:
+        counts = self.digest_counts.get(digest)
+        if counts is None:
             return
-        self.digest_counts.pop(digest, None)
+        bit = self.group_bit(group)
+        remaining = counts.get(bit, 0) - count
+        if remaining > 0:
+            counts[bit] = remaining
+            return
+        counts.pop(bit, None)
+        if counts:
+            self.digests[digest] &= ~bit
+            return
+        del self.digest_counts[digest]
         self.digests.pop(digest, None)
+
+    def digest_of(self, block_hash: bytes | int) -> bytes | None:
+        """The digest a block hash was stored under, by whichever group holds
+        it: vLLM gives a block the same hash in every KV cache group."""
+        for group in self.groups:
+            entry = self.block_refs.get((group, block_hash))
+            if entry is not None:
+                return entry[0]
+        return None
+
+    def store_block(self, group: int | None, block_hash: bytes | int, digest: bytes) -> bool:
+        key = (group, block_hash)
+        known, count = self.block_refs.get(key, (digest, 0))
+        if known != digest:
+            return False
+        self.block_refs[key] = (digest, count + 1)
+        self.add_digest(digest, group)
+        return True
 
     def _evict_oldest(self) -> None:
         n = max(1, int(MAX_DIGESTS * EVICT_FRACTION))
@@ -240,7 +318,7 @@ class Rank:
         n = max(1, int(limit * EVICT_FRACTION))
         for key in list(itertools.islice(self.block_refs, n)):
             digest, count = self.block_refs.pop(key)
-            self.remove_digest(digest, count)
+            self.remove_digest(digest, count, key[0])
         logger.warning("rank %d: block reference table over %d entries, evicted %d oldest",
                        self.index, limit, n)
 
@@ -248,6 +326,10 @@ class Rank:
         self.digests.clear()
         self.digest_counts.clear()
         self.block_refs.clear()
+        # vLLM may come back with a different layout; learn the groups again.
+        self.groups.clear()
+        self.full_mask = 0
+        self.window_masks = {}
 
     def reset(self) -> None:
         """vLLM cleared its whole prefix cache (AllBlocksCleared)."""
@@ -255,11 +337,30 @@ class Rank:
         self.resets += 1
 
     def matched_blocks(self, digests: list[bytes]) -> int:
-        matched = 0
-        for digest in digests:
-            if digest not in self.digests:
+        """Longest prefix, in blocks, that vLLM could reuse from this rank.
+
+        vLLM takes the shortest hit over all KV cache groups. A group without a
+        sliding window needs every block of the prefix. A sliding-window group
+        needs only the blocks covering its window at the end of the prefix.
+        """
+        if not self.digests:
+            return 0
+        held = self.digests
+        full = self.full_mask
+        matched = len(digests)
+        if full:
+            matched = 0
+            for digest in digests:
+                if held.get(digest, 0) & full != full:
+                    break
+                matched += 1
+        # Shortening for one window size can break another; repeat until all agree.
+        while matched:
+            before = matched
+            for need, mask in self.window_masks.items():
+                matched = window_hit(held, digests, matched, need, mask)
+            if matched == before:
                 break
-            matched += 1
         return matched
 
     def load_is_fresh(self, now: float) -> bool:
@@ -433,7 +534,7 @@ class Router:
                     del rank.block_refs[key]
                 else:
                     rank.block_refs[key] = (digest, count - 1)
-                rank.remove_digest(digest)
+                rank.remove_digest(digest, group=group)
             return
         if kind != "BlockStored":
             return
@@ -441,28 +542,34 @@ class Router:
         hashes = event.get("block_hashes") or []
         tokens = event.get("token_ids") or []
         block_size = int(event.get("block_size") or self.block_size)
-        parent = event.get("parent_block_hash")
+        if block_size != self.block_size:
+            return  # e.g. a partial-block entry: it cannot match whole prompt blocks
+        rank.register_group(group, window_blocks(event.get("kv_cache_spec_sliding_window"),
+                                                 block_size))
         if not hashes:
             return
-        previous = b""
-        if parent is not None:
-            entry = rank.block_refs.get((group, parent))
-            if entry is None:
-                return
-            previous = entry[0]
-        chunks = [tokens[i:i + block_size] for i in range(0, len(tokens), block_size)]
-        # Null/masked blocks can make lengths differ; pair what we can safely.
-        pair_count = min(len(hashes), len(chunks))
-        for block_hash, chunk in zip(hashes[:pair_count], chunks[:pair_count]):
-            if len(chunk) != block_size:
-                break
-            previous = block_digest(previous, chunk)
-            key = (group, block_hash)
-            digest, count = rank.block_refs.get(key, (previous, 0))
-            if digest != previous:
-                break
-            rank.block_refs[key] = (previous, count + 1)
-            rank.add_digest(previous)
+        chunks = len(tokens) // block_size
+        if len(hashes) < chunks:
+            # Blocks a sliding window skips are left out of block_hashes but not
+            # out of token_ids, so this event does not say where each hash sits.
+            # vLLM reports the full-history group first, so every kept hash
+            # already has a digest. Unknown ones are ignored.
+            for block_hash in hashes:
+                digest = rank.digest_of(block_hash)
+                if digest is not None:
+                    rank.store_block(group, block_hash, digest)
+        else:
+            previous = b""
+            parent = event.get("parent_block_hash")
+            if parent is not None:
+                # The parent may be a block this group itself skipped.
+                previous = rank.digest_of(parent)
+                if previous is None:
+                    return
+            for i, block_hash in enumerate(hashes[:chunks]):
+                previous = block_digest(previous, tokens[i * block_size:(i + 1) * block_size])
+                if not rank.store_block(group, block_hash, previous):
+                    break
         rank.trim_block_refs()
 
     # ---- health / load ---------------------------------------------------
@@ -524,6 +631,15 @@ class Router:
                         "continue_final_message", "add_generation_prompt"):
                 if key in body:
                     payload[key] = body[key]
+            # /tokenize has no reasoning_effort field, yet the effort changes the
+            # start of the prompt. Pass it the way vLLM's chat request does.
+            effort = body.get("reasoning_effort")
+            kwargs = body.get("chat_template_kwargs") or {}
+            if effort not in (None, "auto") and isinstance(kwargs, dict):
+                kwargs = dict(kwargs)
+                kwargs.setdefault("enable_thinking", effort != "none")
+                kwargs["reasoning_effort"] = effort
+                payload["chat_template_kwargs"] = kwargs
         elif "prompt" in body:
             payload["prompt"] = body["prompt"]
             if "add_special_tokens" in body:
@@ -799,6 +915,8 @@ class Router:
             "policy": self.policy,
             "ranks": [{"url": r.url, "active": r.active, "healthy": r.healthy,
                        "cached_prefix_digests": len(r.digests),
+                       "full_groups": sum(1 for need in r.groups.values() if need is None),
+                       "window_groups": sum(1 for need in r.groups.values() if need is not None),
                        "inflight_tokens": r.inflight_tokens,
                        "pending_prefill": r.pending_prefill,
                        "kv_usage": r.kv_usage, "waiting": r.waiting,

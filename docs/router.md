@@ -83,7 +83,9 @@ vLLM 的 `BlockStored` 事件包含：
 - `block_hashes`：本次新写入的 block hash；
 - `parent_block_hash`：前缀链上的父 block；
 - `token_ids`：这些 block 的 token；
-- `block_size`：默认 128。
+- `block_size`：默认 128；
+- `group_idx` / `kv_cache_spec_sliding_window`：所属 KV cache group，以及滑窗大小
+  （非滑窗组不带该字段）。
 
 router 不依赖 vLLM 内部的 hash 算法，而是自己维护一条 **token 指纹链**：
 
@@ -95,15 +97,29 @@ digest_i = BLAKE2b(digest_{i-1} || tokens[i*128:(i+1)*128])
 每个 rank 保存按插入顺序排列的 digest 集合。收到请求时：
 
 1. 调一次 `/tokenize` 得到 prompt token（在健康 rank 间轮询，避免所有 tokenize
-   压在 rank0 的 API server 上；按 messages/prompt 缓存，避免重复 tokenize）；
+   压在 rank0 的 API server 上；按 messages/prompt 缓存，避免重复 tokenize）。
+   chat 请求的 `reasoning_effort` 会放进 `chat_template_kwargs` 传给 `/tokenize`
+   （写法与 vLLM chat 接口一致；`/tokenize` 本身没有这个字段，而 effort 写在 prompt
+   最前面，漏传会让整条前缀对不上）；
 2. 计算 prompt 的前缀 digest 链；
-3. 对每个 rank 求“从第一个 block 开始连续命中的最长长度”；
+3. 对每个 rank 按下面的混合缓存规则求最长可复用长度；
 4. 按 3.2 的策略在各 rank 之间打分选择。
 
-同一 block 可能由多个 KV cache group 发布。router 按 `(group_idx, block_hash)`
-记引用，`BlockRemoved` 只递减对应组的引用。索引只接受本地 GPU/NPU 事件和省略
-`medium` 的旧事件，CPU、DRAM 和远端事件不参与本地亲和估算。父块未知时跳过该段，
-避免把前缀中间的块当作起点。
+**混合缓存命中规则。** DeepSeek-V4.1 有多个 KV cache group，vLLM 取所有组里最短的命中：
+
+- 无滑窗的组（完整历史）：前缀里的**每个** block 都要在；
+- 滑窗组：只需要命中点之前的 `ceil((window-1)/128)` 个 block（前缀比这短时则需要全部）。
+
+某个组把窗口状态淘汰掉后，即使完整历史还在，可复用长度也会缩短到该组仍有连续
+窗口状态的位置。开启投机解码时 vLLM 会再多要求一个 block，router 不模拟这一点，
+预测最多偏长 128 token。
+
+同一 block 由多个组发布。router 按 `(group_idx, block_hash)` 记引用，`BlockRemoved`
+只递减对应组的引用。滑窗组跳过部分 block 时，事件里的 `block_hashes` 只列保留的块，
+`token_ids` 仍覆盖整段，位置无法从该事件本身读出；router 用同一 hash 在完整历史组
+（vLLM 先发布）里的记录定位，查不到的忽略。索引只接受本地 GPU/NPU 事件和省略
+`medium` 的旧事件，CPU、DRAM 和远端事件不参与本地亲和估算。父块在任何组里都未知时
+跳过该段，避免把前缀中间的块当作起点。block 大小与 `--block-size` 不同的事件忽略。
 
 ### 3.2 打分策略（`DSV41_ROUTER_POLICY=cost`，默认）
 
@@ -152,7 +168,8 @@ score(rank) = 该 rank 上未命中的 prompt token
 - 事件流从 router 启动时开始消费。router 重启后，旧 KV cache 不会重放，
   需要新请求重新填充 digest；如需干净状态可重启 vLLM 或调用 vLLM 的
   reset prefix cache 接口。
-- `AllBlocksCleared` 会清空该 rank 的 digest 表（计入 `digest_resets`）。
+- `AllBlocksCleared` 或事件序号不连续会清空该 rank 的 digest 表和已知的 group 列表
+  （计入 `digest_resets`），之后从新事件重新学习。
 - 事件积压时 publisher 有 HWM。router 对**当前存活**的 digest 设 200k 上限，超出时
   淘汰最旧的 10%（计入 `digest_evicted`，并打 WARNING）。正常情况下存活 digest 只有
   KV 池大小量级（本部署约 8K），不会触发。
@@ -179,8 +196,10 @@ curl --noproxy '*' http://127.0.0.1:8021/router/stats \
   "policy": "cost",
   "ranks": [
     {"url": "http://127.0.0.1:8022", "active": 9, "healthy": true, "cached_prefix_digests": 8139,
+     "full_groups": 2, "window_groups": 10,
      "inflight_tokens": 612000, "pending_prefill": 41000, "kv_usage": 0.77, "waiting": 0},
     {"url": "http://127.0.0.1:8023", "active": 9, "healthy": true, "cached_prefix_digests": 5224,
+     "full_groups": 2, "window_groups": 10,
      "inflight_tokens": 540000, "pending_prefill": 0, "kv_usage": 0.52, "waiting": 0}
   ],
   "digest_evicted": 0,
@@ -194,7 +213,11 @@ curl --noproxy '*' http://127.0.0.1:8021/router/stats \
 }
 ```
 
-- `cached_prefix_digests`：该 rank 当前可匹配的前缀块数；
+- `cached_prefix_digests`：该 rank 上至少被一个组持有的前缀块数（不等于可命中长度）；
+- `full_groups` / `window_groups`：从事件里学到的无滑窗组数与滑窗组数（示例数值仅为
+  示意）。收到流量后 `window_groups` 应大于 0；若为 0，说明事件没带
+  `kv_cache_spec_sliding_window`，router 会要求所有组都持有完整前缀，从而明显低估
+  命中长度，此时应回滚路由文件；
 - `inflight_tokens`：正在该 rank 上的请求的 prompt token 之和（KV 占用的近似）；
 - `pending_prefill`：已派发但尚未出首个响应字节的未命中 prompt token（prefill 排队量）；
 - `kv_usage` / `waiting` / `kv_cache_size_tokens`：最近一次抓到的占用率、等待请求数和

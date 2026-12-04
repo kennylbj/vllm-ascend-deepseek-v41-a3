@@ -70,7 +70,7 @@ native 运行时：
 
 1. 客户端 POST `/v1/chat/completions` 到 router `:8021`；
 2. router 调 `/tokenize` 取 prompt token，计算 128-token 前缀指纹链；根据各 rank
-   的 KV 事件和负载评分选择目标 rank；
+   的 KV 事件（按各 KV cache group 的命中规则）和负载评分选择目标 rank；
 3. 请求转发到 rank 的独立 ApiServer `:8022`–`:8025`；
 4. ApiServer 做 reasoning parser / tool parser；
 5. 调度器按 prefix cache 命中与 KV 块分配决定 batch；
