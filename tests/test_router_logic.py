@@ -79,16 +79,21 @@ class RankTest(unittest.TestCase):
         self.assertEqual(rank.matched_blocks(digests), 3)
         self.assertEqual(rank.matched_blocks([b"a", b"x", b"c"]), 1)
 
-    def test_refcount_keeps_digest_until_all_groups_removed(self) -> None:
+    def test_references_are_counted_per_group(self) -> None:
         rank = prefix_router.Rank(0, "http://127.0.0.1:1")
         digest = b"x" * 16
         # vLLM publishes the same block once per KV-cache group.
-        rank.add_digest(digest)
-        rank.add_digest(digest)
-        rank.remove_digest(digest)
-        self.assertIn(digest, rank.digests)
-        rank.remove_digest(digest)
+        rank.add_digest(digest, 0)
+        rank.add_digest(digest, 0)              # two physical blocks, same content
+        rank.add_digest(digest, 1)
+        rank.remove_digest(digest, group=0)
+        self.assertEqual(rank.matched_blocks([digest]), 1)
+        rank.remove_digest(digest, group=0)
+        self.assertIn(digest, rank.digests)                  # group 1 still holds it
+        self.assertEqual(rank.matched_blocks([digest]), 0)   # but group 0 needs it too
+        rank.remove_digest(digest, group=1)
         self.assertNotIn(digest, rank.digests)
+        self.assertEqual(rank.digest_counts, {})
 
     def test_churn_does_not_wipe_live_prefix(self) -> None:
         """Regression: the bound used to count cumulative inserts, so ~200k
@@ -151,6 +156,50 @@ class RankTest(unittest.TestCase):
         self.assertTrue(rank.saturated(0.9, now))                  # KV nearly full
         rank.load_ts = now - prefix_router.LOAD_STALE_S - 1
         self.assertFalse(rank.saturated(0.9, now))                 # stale -> ignored
+
+
+class HybridHitRuleTest(unittest.TestCase):
+    """A hit is the shortest over all KV cache groups: full-history groups need
+    the whole prefix, sliding-window groups only the tail ending at the hit."""
+
+    D = [b"d%02d" % i for i in range(12)]
+
+    def rank(self, full, windows) -> "prefix_router.Rank":
+        """``windows`` maps group -> (blocks its window needs, blocks it holds)."""
+        rank = prefix_router.Rank(0, "http://127.0.0.1:1")
+        rank.register_group(0)
+        for i in full:
+            rank.add_digest(self.D[i], 0)
+        for group, (need, held) in windows.items():
+            rank.register_group(group, need)
+            for i in held:
+                rank.add_digest(self.D[i], group)
+        return rank
+
+    def test_window_blocks_follows_vllm(self) -> None:
+        for window, need in ((None, None), (1, 1), (128, 1), (129, 1), (130, 2), (512, 4)):
+            self.assertEqual(prefix_router.window_blocks(window, 128), need, window)
+
+    def test_window_group_needs_only_the_tail_ending_at_the_hit(self) -> None:
+        self.assertEqual(self.rank(range(12), {2: (2, [4, 5])}).matched_blocks(self.D), 6)
+
+    def test_without_a_complete_tail_only_the_run_from_the_start_counts(self) -> None:
+        self.assertEqual(self.rank(range(12), {2: (4, [0, 1, 6, 7])}).matched_blocks(self.D), 2)
+
+    def test_full_group_still_needs_every_block(self) -> None:
+        self.assertEqual(self.rank([0, 1, 2, 4, 5], {2: (1, [1, 5])}).matched_blocks(self.D), 2)
+
+    def test_different_window_sizes_agree_on_one_length(self) -> None:
+        rank = self.rank(range(12), {2: (1, [2, 5, 8]), 3: (2, [4, 5, 9, 10])})
+        self.assertEqual(rank.matched_blocks(self.D), 6)
+
+    def test_union_of_groups_is_not_a_hit(self) -> None:
+        """Regression: the full group holds 12 blocks but the window group only
+        has state ending at block 6; the router used to predict 12."""
+        rank = self.rank(range(12), {2: (1, [5])})
+        self.assertEqual(rank.matched_blocks(self.D), 6)
+        rank.remove_digest(self.D[5], group=2)
+        self.assertEqual(rank.matched_blocks(self.D), 0)
 
 
 class LoadAccountingTest(unittest.TestCase):
@@ -334,6 +383,37 @@ class TokenizePayloadTest(unittest.TestCase):
         self.assertNotIn("max_tokens", payload)
         self.assertNotIn("temperature", payload)
 
+    def test_reasoning_effort_reaches_the_chat_template(self) -> None:
+        """Regression: /tokenize has no reasoning_effort field, so every request
+        was tokenized at the default effort, which differs in the first block."""
+        router = make_router()
+        body = {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low"}
+        low = router._tokenize_payload(body)
+        self.assertEqual(low["chat_template_kwargs"],
+                         {"reasoning_effort": "low", "enable_thinking": True})
+        self.assertNotIn("reasoning_effort", low)
+        off = router._tokenize_payload(dict(body, reasoning_effort="none"))
+        self.assertEqual(off["chat_template_kwargs"],
+                         {"reasoning_effort": "none", "enable_thinking": False})
+        self.assertNotEqual(router._body_key(low), router._body_key(off))   # separate cache entries
+
+    def test_reasoning_effort_precedence_matches_vllm(self) -> None:
+        kwargs = {"reasoning_effort": 10, "enable_thinking": False, "other": 1}
+        body = {"messages": [], "reasoning_effort": "max", "chat_template_kwargs": kwargs}
+        payload = make_router()._tokenize_payload(body)
+        self.assertEqual(payload["chat_template_kwargs"],
+                         {"reasoning_effort": "max", "enable_thinking": False, "other": 1})
+        self.assertEqual(kwargs["reasoning_effort"], 10)          # request body untouched
+
+    def test_without_request_level_effort_template_kwargs_pass_through(self) -> None:
+        router = make_router()
+        for extra in ({}, {"reasoning_effort": None}):
+            body = dict(extra, messages=[])
+            self.assertNotIn("chat_template_kwargs", router._tokenize_payload(body))
+            body["chat_template_kwargs"] = {"reasoning_effort": 10}
+            self.assertEqual(router._tokenize_payload(body)["chat_template_kwargs"],
+                             {"reasoning_effort": 10})
+
     def test_tokenize_targets_rotate_over_healthy_ranks(self) -> None:
         router = make_router()
         first = [router._tokenize_targets()[0].index for _ in range(4)]
@@ -352,12 +432,18 @@ class BlockStored(msgspec.Struct, omit_defaults=True, gc=False, tag=True):
     medium: object = None
     lora_name: object = None
     group_idx: object = None
+    kv_cache_spec_kind: object = None
+    kv_cache_spec_sliding_window: object = None
 
 
 class BlockRemoved(msgspec.Struct, omit_defaults=True, gc=False, tag=True):
     block_hashes: list
     medium: object = None
     group_idx: object = None
+
+
+class AllBlocksCleared(msgspec.Struct, omit_defaults=True, gc=False, tag=True):
+    pass
 
 
 class _Batch(msgspec.Struct, array_like=True, omit_defaults=True, gc=False):
@@ -404,11 +490,15 @@ class KvEventTest(unittest.TestCase):
             BlockStored(hashes, None, tokens, self.BS, group_idx=0),
             BlockStored(hashes, None, tokens, self.BS, group_idx=1),
         ])
-        for group in (0, 0, 0):
-            self.feed(router, 0, [BlockRemoved(hashes, group_idx=group)])
-            self.assertEqual(router.ranks[0].matched_blocks(probe), 1)
+        rank = router.ranks[0]
+        self.feed(router, 0, [BlockRemoved(hashes, group_idx=0)])
+        self.assertEqual(rank.matched_blocks(probe), 1)   # group 0 holds one more reference
+        self.feed(router, 0, [BlockRemoved(hashes, group_idx=0)])
+        self.assertEqual(rank.matched_blocks(probe), 0)   # group 0 lost it: vLLM would miss
+        self.feed(router, 0, [BlockRemoved(hashes, group_idx=0)])
+        self.assertEqual(len(rank.digests), 1)            # nothing taken from group 1
         self.feed(router, 0, [BlockRemoved(hashes, group_idx=1)])
-        self.assertEqual(router.ranks[0].matched_blocks(probe), 0)
+        self.assertEqual(len(rank.digests), 0)
 
     def test_missing_parent_does_not_turn_a_middle_block_into_a_prefix(self) -> None:
         router = make_router()
@@ -434,31 +524,112 @@ class KvEventTest(unittest.TestCase):
         self.assertEqual(router.ranks[0].matched_blocks(probe), n)
         self.assertEqual(router.ranks[1].matched_blocks(probe), 0)
 
-    def test_twelve_groups_fuzz_matches_oracle(self) -> None:
-        """12 KV-cache groups, all block_size 128 (the production layout): chunked
-        prefill, per-group eviction under pressure. The router's belief must equal
-        'a block is cached if any group still holds it, contiguous from block 0'."""
-        rng = random.Random(7)
-        groups = 12
+    def window_event(self, hashes, tokens, kept, group=2, window=256):
+        """A sliding-window group's BlockStored as vLLM builds it when blocks are
+        skipped: block_hashes lists the kept blocks only, token_ids covers the
+        whole range, and the parent is the block before the range."""
+        return BlockStored([hashes[i] for i in kept], None, tokens, self.BS, group_idx=group,
+                           kv_cache_spec_kind="sliding_window_mla",
+                           kv_cache_spec_sliding_window=window)
+
+    def test_skipped_blocks_are_filed_at_their_own_positions(self) -> None:
+        """Regression: the kept tail hashes were paired with the first chunks."""
         router = make_router()
         rank = router.ranks[0]
-        hlist = []           # one entry per physical (group, hash) block
-        hash_refs = {}       # hash -> physical blocks across groups
+        t = toks(1, 20)
+        h = chain_hashes(t, self.BS)
+        probe = prefix_router.prefix_digests(t)
+        self.feed(router, 0, [BlockStored(h, None, t, self.BS, group_idx=0),
+                              self.window_event(h, t, [18, 19])])
+        self.assertEqual(rank.block_refs[(2, h[18])][0], probe[18])
+        self.assertEqual(rank.block_refs[(2, h[19])][0], probe[19])
+        self.assertEqual(rank.matched_blocks(probe), 20)
+        self.assertEqual(rank.matched_blocks(probe[:19]), 0)     # no window ends at block 19
+        self.feed(router, 0, [BlockRemoved(h, group_idx=0)])     # full history evicted
+        self.assertEqual(rank.matched_blocks(probe), 0)
+
+    def test_event_whose_parent_the_group_skipped_is_kept(self) -> None:
+        router = make_router()
+        t = toks(1, 8)
+        h = chain_hashes(t, self.BS)
+        half = 4 * self.BS
+        self.feed(router, 0, [
+            BlockStored(h[:4], None, t[:half], self.BS, group_idx=0),
+            self.window_event(h, t[:half], [0], window=128),
+            BlockStored(h[4:], h[3], t[half:], self.BS, group_idx=0),
+            # Every block of this range is kept, but the parent never was.
+            BlockStored(h[4:], h[3], t[half:], self.BS, group_idx=2,
+                        kv_cache_spec_sliding_window=128),
+        ])
+        self.assertEqual(router.ranks[0].matched_blocks(prefix_router.prefix_digests(t)), 8)
+
+    def test_skipped_block_event_with_unknown_positions_is_ignored(self) -> None:
+        """E.g. the router restarted and never saw the full-history blocks."""
+        router = make_router()
+        t = toks(1, 8)
+        h = chain_hashes(t, self.BS)
+        self.feed(router, 0, [self.window_event(h, t, [6, 7])])
+        self.assertEqual(len(router.ranks[0].digests), 0)
+
+    def test_group_that_kept_nothing_is_still_required(self) -> None:
+        router = make_router()
+        t = toks(1, 8)
+        h = chain_hashes(t, self.BS)
+        self.feed(router, 0, [BlockStored(h, None, t, self.BS, group_idx=0),
+                              self.window_event(h, t, [])])
+        self.assertEqual(router.ranks[0].matched_blocks(prefix_router.prefix_digests(t)), 0)
+
+    def test_reset_forgets_the_group_layout(self) -> None:
+        """vLLM may restart with another layout; a stale group must not block
+        every later hit."""
+        router = make_router()
+        t = toks(1, 4)
+        h = chain_hashes(t, self.BS)
+        self.feed(router, 0, [BlockStored(h, None, t, self.BS, group_idx=0),
+                              self.window_event(h, t, [3]), AllBlocksCleared(),
+                              BlockStored(h, None, t, self.BS, group_idx=0)])
+        self.assertEqual(router.ranks[0].matched_blocks(prefix_router.prefix_digests(t)), 4)
+
+    def test_partial_block_entry_is_ignored(self) -> None:
+        router = make_router()
+        t = toks(1, 1)
+        self.feed(router, 0, [BlockStored(chain_hashes(t, 64)[:1], None, t[:64], 64, group_idx=5)])
+        self.assertEqual((len(router.ranks[0].digests), router.ranks[0].groups), (0, {}))
+
+    def test_hybrid_groups_fuzz_matches_oracle(self) -> None:
+        """The production shape: one full-history group, eleven sliding-window
+        groups, chunked prefill, blocks skipped by the window, per-group eviction
+        under pressure. The oracle applies vLLM's hit rule by brute force."""
+        rng = random.Random(7)
+        window = {g: 257 for g in range(2, 12)}       # needs 2 trailing blocks
+        window[12] = 512                              # needs 4
+        need = {g: prefix_router.window_blocks(w, self.BS) for g, w in window.items()}
+        router = make_router()
+        rank = router.ranks[0]
+        physical = []        # one entry per physical (group, hash) block
+        refs = {}            # (group, hash) -> physical blocks
         reqs = []
         shared = toks(1, 6)
-        checks = mismatches = 0
+        checks = mismatches = partial = 0
 
-        def evict_one() -> None:
-            i = rng.randrange(len(hlist))
-            g, hh = hlist[i]
-            hlist[i] = hlist[-1]
-            hlist.pop()
-            self.feed(router, 0, [BlockRemoved(block_hashes=[hh], group_idx=g)])
-            hash_refs[hh] -= 1
-            if hash_refs[hh] == 0:
-                del hash_refs[hh]
+        def evict(i: int) -> None:
+            group, hh = physical[i]
+            physical[i] = physical[-1]
+            physical.pop()
+            self.feed(router, 0, [BlockRemoved(block_hashes=[hh], group_idx=group)])
+            refs[(group, hh)] -= 1
+            if not refs[(group, hh)]:
+                del refs[(group, hh)]
 
-        for step in range(500):
+        def oracle(h: list) -> int:
+            for length in range(len(h), 0, -1):
+                if (all((0, hh) in refs for hh in h[:length])
+                        and all((g, hh) in refs for g, n in need.items()
+                                for hh in h[max(0, length - n):length])):
+                    return length
+            return 0
+
+        for step in range(400):
             if rng.random() < 0.4 or not reqs:
                 tail = toks(1000 + step, rng.randint(1, 8))
                 t = shared + tail if rng.random() < 0.6 else tail
@@ -467,31 +638,33 @@ class KvEventTest(unittest.TestCase):
                 i = 0
                 while i < len(h):
                     j = min(len(h), i + rng.randint(1, 5))       # chunked prefill
-                    for g in range(groups):
+                    for group in [0] + sorted(window):           # vLLM reports in group order
+                        kept = [k for k in range(i, j) if group == 0 or rng.random() < 0.9]
                         self.feed(router, 0, [BlockStored(
-                            block_hashes=h[i:j], parent_block_hash=(h[i - 1] if i else None),
-                            token_ids=t[i * self.BS:j * self.BS], block_size=self.BS, group_idx=g)])
-                        for hh in h[i:j]:
-                            hlist.append((g, hh))
-                            hash_refs[hh] = hash_refs.get(hh, 0) + 1
+                            block_hashes=[h[k] for k in kept],
+                            parent_block_hash=(h[i - 1] if i else None),
+                            token_ids=t[i * self.BS:j * self.BS], block_size=self.BS,
+                            group_idx=group, kv_cache_spec_sliding_window=window.get(group))])
+                        for k in kept:
+                            physical.append((group, h[k]))
+                            refs[(group, h[k])] = refs.get((group, h[k]), 0) + 1
                     i = j
-            elif hlist:
-                evict_one()
-            while len(hlist) > 900:                              # pool capacity
-                evict_one()
-            if step % 10 == 0:
-                for t, h in rng.sample(reqs, min(3, len(reqs))):
-                    truth = 0
-                    for hh in h:
-                        if hh not in hash_refs:
-                            break
-                        truth += 1
-                    got = rank.matched_blocks(prefix_router.prefix_digests(t + [3], self.BS))
+            elif physical:
+                evict(rng.randrange(len(physical)))
+            while len(physical) > 2500:                          # pool capacity
+                evict(rng.randrange(len(physical)))
+            if step % 5 == 0:
+                for t, h in rng.sample(reqs, min(4, len(reqs))) + reqs[-2:]:
+                    truth = oracle(h)
                     checks += 1
-                    mismatches += got != truth
-        self.assertGreater(checks, 100)
+                    partial += 0 < truth < len(h)
+                    mismatches += rank.matched_blocks(
+                        prefix_router.prefix_digests(t + [3], self.BS)) != truth
+        self.assertGreater(checks, 300)
+        self.assertGreater(partial, 30)                          # the rule is really exercised
         self.assertEqual(mismatches, 0)
-        self.assertEqual(len(rank.digests), len(hash_refs))      # no leaked digests
+        self.assertEqual(len(rank.digests), len({hh for _, hh in refs}))   # no leaked digests
+        self.assertEqual(len(rank.block_refs), len(refs))
 
 
 if __name__ == "__main__":
