@@ -1,0 +1,127 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py
+index ae7b014..9aa0563 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/ascend_store_connector.py
+@@ -618,9 +618,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
+         return self.connector_worker.build_connector_worker_meta()
+ 
+     def get_kv_connector_stats(self) -> KVConnectorStats | None:
+-        if self.connector_worker is None:
+-            return None
+-        return self.connector_worker.get_stats()
++        if self.connector_worker is not None:
++            return self.connector_worker.get_stats()
++        if self.connector_scheduler is not None:
++            return self.connector_scheduler.get_stats()
++        return None
+ 
+     @classmethod
+     def build_kv_connector_stats(cls, data: dict[str, Any] | None = None) -> KVConnectorStats:
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metrics.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metrics.py
+index 1d1c5ce..b056b2f 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metrics.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/metrics.py
+@@ -44,6 +44,9 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
+         return not self.data
+ 
+     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
++        for name in ("lookup_count", "lookup_seconds"):
++            if name in other.data:
++                self.data[name] = self.data.get(name, 0) + other.data[name]
+         if durations := other.data.get("load_get_duration_seconds"):
+             self.data.setdefault("load_get_duration_seconds", []).extend(durations)
+         if num_keys := other.data.get("load_get_keys"):
+@@ -62,6 +65,9 @@ class AscendStoreKVConnectorStats(KVConnectorStats):
+             reduced["ascend_store_load_get_count"] = len(durations)
+             reduced["ascend_store_load_get_avg_ms"] = round(fmean(durations) * 1e3, 3)
+             reduced["ascend_store_load_get_keys"] = self.data.get("load_get_keys", 0)
++        if count := self.data.get("lookup_count"):
++            reduced["ascend_store_lookup_count"] = count
++            reduced["ascend_store_lookup_avg_ms"] = round(self.data["lookup_seconds"] / count * 1e3, 3)
+         return reduced
+ 
+     def record_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:
+@@ -115,6 +121,20 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
+             ),
+             per_engine_labelvalues,
+         )
++        self._lookup_metrics = {
++            name: create_metric_per_engine(
++                self._counter_cls(
++                    name=f"vllm:ascend_store_{name}_total",
++                    documentation=documentation,
++                    labelnames=labelnames,
++                ),
++                per_engine_labelvalues,
++            )
++            for name, documentation in (
++                ("lookup_count", "Scheduler external KV lookup RPC calls, including failed calls."),
++                ("lookup_seconds", "Total wall time of scheduler external KV lookup RPC calls."),
++            )
++        }
+         self._load_get_keys = create_metric_per_engine(
+             self._counter_cls(
+                 name="vllm:ascend_store_load_get_keys_total",
+@@ -125,6 +145,9 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
+         )
+ 
+     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0) -> None:
++        for name, metrics in self._lookup_metrics.items():
++            if name in transfer_stats_data and engine_idx in metrics:
++                metrics[engine_idx].inc(transfer_stats_data[name])
+         metric = self._load_get_duration.get(engine_idx)
+         if metric is not None:
+             for duration in transfer_stats_data.get("load_get_duration_seconds", ()):
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
+index 6411795..e53547f 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
+@@ -1,4 +1,5 @@
+ import math
++import time
+ from abc import ABC, abstractmethod
+ from typing import Any
+ 
+@@ -43,6 +44,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+     normalize_block_ids_by_group,
+     uses_hybrid_kv_cache,
+ )
++from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import AscendStoreKVConnectorStats
+ 
+ 
+ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
+@@ -198,6 +200,19 @@ class BaseKVPoolScheduler(ABC):
+         self.model_name = model_config.model.split("/")[-1]
+ 
+         self.client: LookupKeyClient | None = None
++        self.lookup_count = 0
++        self.lookup_seconds = 0.0
++
++    def get_stats(self) -> AscendStoreKVConnectorStats | None:
++        """Hand over the lookup RPC statistics gathered since the last call."""
++        if not self.lookup_count:
++            return None
++        stats = AscendStoreKVConnectorStats(
++            data={"lookup_count": self.lookup_count, "lookup_seconds": self.lookup_seconds}
++        )
++        self.lookup_count = 0
++        self.lookup_seconds = 0.0
++        return stats
+ 
+     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
+         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
+@@ -1070,9 +1085,13 @@ class KVPoolScheduler(BaseKVPoolScheduler):
+             return None
+         if self.client is None or self.client.closed:
+             self.client = LookupKeyClient(self.vllm_config)
+-        return self.client.lookup(
++        started = time.perf_counter()
++        result = self.client.lookup(
+             token_len,
+             request.block_hashes,
+             self.kv_cache_group_ids,
+             hbm_hit_tokens=num_computed_tokens,
+         )
++        self.lookup_count += 1
++        self.lookup_seconds += time.perf_counter() - started
++        return result

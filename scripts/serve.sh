@@ -3,11 +3,13 @@
 # serve.sh — start / stop / inspect the DeepSeek-V4.1-Flash-1017-w8a8 server
 #
 # Production configuration baked in:
-#   * vLLM Ascend v0.30.0rc2 (DSV41_RUNTIME=native rootfs, or =docker container)
+#   * vLLM Ascend v0.34.0rc1 (DSV41_RUNTIME=docker container; the native rootfs
+#     path has not been validated on this version)
 #   * DP4 / TP4 on one 8-card A3 node (16 dies), expert parallel
-#   * Model Runner V2 + DSpark speculative decoding (K=5)
+#   * DSpark speculative decoding (K=5)
 #   * FULL_DECODE_ONLY ACL graph with 6N-sized buckets
-#   * 360448-token context (DSV41_MAX_MODEL_LEN), prefix caching,
+#   * 360448-token context (DSV41_MAX_MODEL_LEN), prefix caching with sparse
+#     sliding-window checkpoints (DSV41_PREFIX_CACHE_RETENTION_INTERVAL=4096),
 #     engram CPU offload / DP shared memory, prompt_tokens_details in usage
 #   * optional Bearer-token authentication (--api-key)
 #
@@ -38,6 +40,9 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_SPEC_TOKENS:=5}"
 : "${DSV41_USE_V2:=1}"
 : "${DSV41_ENABLE_PREFIX_CACHING:=1}"
+# Tokens between retained sliding-window checkpoints: 0 or a multiple of the block
+# size. None keeps every checkpoint (dense; far fewer conversations stay cached).
+: "${DSV41_PREFIX_CACHE_RETENTION_INTERVAL:=4096}"
 : "${DSV41_ENABLE_EXPERT_PARALLEL:=1}"
 : "${DSV41_ENABLE_PROMPT_TOKENS_DETAILS:=1}"    # usage.prompt_tokens_details.cached_tokens
 : "${DSV41_OFFLINE:=1}"                         # never reach out to model hubs / usage-stat servers
@@ -68,7 +73,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_ROUTER_PREFILL_WEIGHT:=0.5}"         # weight of prompt tokens already queued for prefill
 : "${DSV41_ROUTER_LOAD_INTERVAL:=2}"            # seconds between /metrics scrapes (0 disables)
 
-RUN_ID="dsv41w8a8rc2-$(date +%Y%m%d_%H%M%S)"
+RUN_ID="dsv41rc1-$(date +%Y%m%d_%H%M%S)"
 LOG_FILE="$DSV41_RESULTS/serve_${RUN_ID}.log"
 
 stop_router() {
@@ -226,7 +231,11 @@ export VLLM_ENGINE_READY_TIMEOUT_S="$DSV41_ENGINE_READY_TIMEOUT_S"
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_BUFFSIZE="$DSV41_HCCL_BUFFSIZE"
 export HCCL_OP_EXPANSION_MODE="$DSV41_HCCL_OP_EXPANSION_MODE"
-[ "$DSV41_USE_V2" = "1" ] && export VLLM_USE_V2_MODEL_RUNNER=1
+# v0.34.0 has only Model Runner V2.
+if [ "$DSV41_USE_V2" != "1" ]; then
+  echo "[serve] ❌ DSV41_USE_V2=$DSV41_USE_V2 不再支持：v0.34.0rc1 只有 Model Runner V2" >&2
+  exit 1
+fi
 
 # Air-gapped nodes: the model is a local directory; stop transformers / hub /
 # vLLM from probing the internet (each probe otherwise waits for a timeout).
@@ -239,26 +248,10 @@ fi
 # kill_vllm.sh only touch tagged processes, never other vLLM/NPU jobs on the node.
 export DSV41_PROC_TAG="$DSV41_INSTANCE_ID"
 
-# jemalloc reduces allocator contention during long decode loops.
-JEMALLOC=${DSV41_JEMALLOC:-$RFS/usr/lib/aarch64-linux-gnu/libjemalloc.so.2}
-if [ -f "$JEMALLOC" ]; then
-  export LD_PRELOAD="$JEMALLOC${LD_PRELOAD:+:$LD_PRELOAD}"
-fi
-
-# Optimization gates. They are also defaulted to 1 inside the patched tree
-# (spawned workers do not inherit os.environ), but exporting them keeps the
-# configuration self-documenting and works when running without patches.
-export VLLM_ASCEND_V41_TRITON_SLOT_MAPPING="${VLLM_ASCEND_V41_TRITON_SLOT_MAPPING:-1}"
-export VLLM_ASCEND_ROPE_INDEX_SELECT="${VLLM_ASCEND_ROPE_INDEX_SELECT:-1}"
-export VLLM_ASCEND_V41_MOE_MASK_RANGE="${VLLM_ASCEND_V41_MOE_MASK_RANGE:-1}"
-export VLLM_ASCEND_V41_O_PROJ_2D="${VLLM_ASCEND_V41_O_PROJ_2D:-1}"
-export VLLM_ASCEND_V41_QLI_NO_CANDIDATE="${VLLM_ASCEND_V41_QLI_NO_CANDIDATE:-1}"
-export VLLM_ASCEND_V41_ENGRAM_WKV_TP="${VLLM_ASCEND_V41_ENGRAM_WKV_TP:-1}"
-
 # ---- rootfs Python + CANN --------------------------------------------------
 export PYTHONHOME="$PYTHON_HOME_DIR"
 export PYTHONPATH="$RFS/vllm-workspace/vllm-ascend:$RFS/vllm-workspace/vllm"
-# Use the concrete cann-9.2.0 directory, not the ascend-toolkit/latest symlink:
+# Use the concrete cann-<version> directory, not the ascend-toolkit/latest symlink:
 # the driver performs a host-path check that fails through the symlink.
 export ASCEND_HOME_PATH="$CANN"
 export ASCEND_TOOLKIT_HOME="$CANN"
@@ -309,6 +302,9 @@ ARGS=(
   --speculative-config "$SPEC_JSON"
   --engram-config "$ENGRAM_JSON"
   --additional-config "$ADDITIONAL_JSON"
+  # Both differ from the v0.34.0 defaults (bounded replay on, interval 0).
+  --no-swa-bounded-replay
+  --prefix-cache-retention-interval "$DSV41_PREFIX_CACHE_RETENTION_INTERVAL"
 )
 
 if [ "$DSV41_LB_MODE" = "external" ]; then
@@ -365,16 +361,14 @@ if spec is None or not spec.submodule_search_locations:
 print(Path(next(iter(spec.submodule_search_locations))) / "lib")
 ')
     export LD_LIBRARY_PATH="$kv_lib:$LD_LIBRARY_PATH"
+    # Without the lookup patch one failed Memcache query stops the engine.
+    bash "$SELF_DIR/apply_patches.sh" verify ||
+      dsv41_kv_error "补丁校验失败；请运行 container.sh up 应用补丁"
     "$PY" - <<'PY'
 from importlib.metadata import version
-from inspect import getsource
 
 from memcache_hybrid import DistributedObjectStore
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
 
-resume = getsource(KVPoolScheduler._process_new_request)
-if "self._preempted_req_ids.discard(request.req_id)" not in resume:
-    raise SystemExit("[kv] 缺少 0101-kvpool-mrv2-resume 修复，请运行 container.sh up 应用补丁")
 print(f"[kv] memcache-hybrid {version('memcache-hybrid')}, memfabric-hybrid {version('memfabric-hybrid')}")
 PY
     KV_TRANSFER_JSON=$(printf '{"kv_connector":"AscendStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"memcache","use_layerwise":false,"lookup_rpc_port":"%s"}}' "$DSV41_PORT")
@@ -387,8 +381,8 @@ fi
 echo "[serve] runtime=$DSV41_RUNTIME ROOTFS=$DSV41_ROOTFS instance=$DSV41_INSTANCE_ID offline=$DSV41_OFFLINE"
 echo "[serve] model=$DSV41_MODEL tp=$DSV41_TP dp=$DSV41_DP port=$DSV41_PORT served=$DSV41_SERVED_NAME"
 echo "[serve] api-key: $([ -n "$DSV41_API_KEY" ] && echo "已启用 (len=${#DSV41_API_KEY})" || echo "未启用 (仅限内网)")"
-echo "[serve] V2=$DSV41_USE_V2 DSpark K=$DSV41_SPEC_TOKENS FULL_DECODE_ONLY max_len=$DSV41_MAX_MODEL_LEN prompt_tokens_details=$DSV41_ENABLE_PROMPT_TOKENS_DETAILS"
-echo "[serve] gates: triton_slot=$VLLM_ASCEND_V41_TRITON_SLOT_MAPPING rope_idx=$VLLM_ASCEND_ROPE_INDEX_SELECT moe_mask=$VLLM_ASCEND_V41_MOE_MASK_RANGE qli=$VLLM_ASCEND_V41_QLI_NO_CANDIDATE engram_wkv_tp=$VLLM_ASCEND_V41_ENGRAM_WKV_TP o_proj_2d=$VLLM_ASCEND_V41_O_PROJ_2D"
+echo "[serve] DSpark K=$DSV41_SPEC_TOKENS FULL_DECODE_ONLY max_len=$DSV41_MAX_MODEL_LEN prompt_tokens_details=$DSV41_ENABLE_PROMPT_TOKENS_DETAILS"
+echo "[serve] prefix cache: retention_interval=$DSV41_PREFIX_CACHE_RETENTION_INTERVAL swa_bounded_replay=off"
 echo "[serve] engram: cpu_offload=true dp_shared_memory=true"
 echo "[serve] 日志：$LOG_FILE"
 

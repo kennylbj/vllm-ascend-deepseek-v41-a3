@@ -1,7 +1,7 @@
 # 离线部署指南：Kylin V10 + docker 运行时
 
 本文面向**没有外网、宿主较老**的 A3 服务器（目标机：Kylin V10 aarch64，glibc 2.28，
-Python 3.7.9，Docker 29.3.1，镜像 `quay.io/ascend/vllm-ascend:v0.30.0rc2-a3` 已 `docker load`），
+Python 3.7.9，Docker 29.3.1，镜像 `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` 已 `docker load`），
 给出从零到可服务、再到日常运维的完整步骤。每一步都有**判定点（Gate）**，失败时先看
 [第 12 节](#12-故障排查)。
 
@@ -69,7 +69,7 @@ container.sh up/exec/shell/down                    └─ prefix_router.py
 | 驱动 | 25.5.1（`/usr/local/Ascend/driver/version.info`；README 基线 25.2.1） |
 | 内存 | 1020 GiB |
 | Docker | 29.3.1，overlay2，cgroup v1，Docker Root `/var/lib/docker`（`/` 剩余约 94 GB） |
-| 镜像 | `quay.io/ascend/vllm-ascend:v0.30.0rc2-a3`，23.99 GB；容器内 vllm-ascend 提交 `8fde6d4e3`（与补丁基线一致） |
+| 镜像 | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`，约 23 GB；容器内 vllm-ascend 提交 `f76408ca5`（与补丁基线一致） |
 | 权重 | `/data/DeepSeek-V4.1-Flash-1017-w8a8`（本地 XFS，`/data` 剩余约 912 GB），142 个 shard |
 | 宿主工具 | git / patch / curl / ss 均存在 |
 | 镜像内工具 | python3(=3.12.13) / bash / ps / netstat / curl / patch / git / awk / find / sort 存在；**没有 `ss`**（脚本会退回 `netstat`） |
@@ -103,7 +103,7 @@ vi config/dsv41.local.env
 | 变量 | 预设值 | 说明 |
 |---|---|---|
 | `DSV41_RUNTIME` | `docker` | 切换到容器运行时 |
-| `DSV41_IMAGE` | `quay.io/ascend/vllm-ascend:v0.30.0rc2-a3` | 必须与 `docker images` 中一致 |
+| `DSV41_IMAGE` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` | 必须与 `docker images` 中一致 |
 | `DSV41_MODEL` | `/data/DeepSeek-V4.1-Flash-1017-w8a8` | 以相同路径挂入容器（只读） |
 | `DSV41_API_KEY` | 需要你填 | 非空即启用 Bearer 鉴权 |
 | `DSV41_STATE_DIR` | `/data/dsv41` | 容器 `/root/.cache`（编译缓存）与 `/root/ascend`（CANN 日志）落在这里 |
@@ -131,7 +131,7 @@ bash scripts/container.sh status
 ```
 
 `up` 做的事：检查镜像和模型 → `docker run -d --name dsv41 --init --restart unless-stopped …`
-→ 等容器可 exec → 核对镜像一致性与 vllm-ascend 提交（应为 `8fde6d4e3`）→
+→ 等容器可 exec → 核对镜像一致性与 vllm-ascend 提交（应为 `f76408ca5`）→
 `apply_patches.sh apply` → 启用 KV offload 时启动并检查 MetaService。典型输出末尾为
 `✅ 容器就绪: dsv41`。
 
@@ -159,7 +159,7 @@ make probe        # 等价于 DSV41_PROBE=1 bash scripts/serve.sh
 ```
 torch 2.10.0+cpu torch_npu 2.10.0.post7
 npu_count 16
-vllm 0.30.0 vllm_ascend <版本或 ?>
+vllm 0.34.0 vllm_ascend <版本或 ?>
 ```
 
 `npu_count` 必须是 16。若 `ImportError` / 找不到 `libXXX.so`，说明驱动库挂载或环境有问题，
@@ -173,8 +173,8 @@ bash scripts/doctor.sh
 ```
 
 docker 运行时会检查：docker daemon、镜像、容器、容器内 Python/CANN/源码/`vllm_ascend_C*.so`、
-驱动库与 `npu-smi` 是否可见、模型是否可见、宿主与容器 glibc（仅供记录）、补丁与 6 个 gate、
-权重 142 个 shard、API key、端口、磁盘。不应有 ❌。
+驱动库与 `npu-smi` 是否可见、模型是否可见、宿主与容器 glibc（仅供记录）、补丁记录、
+权重索引引用的分片、API key、端口、磁盘。不应有 ❌。
 
 ---
 
@@ -389,32 +389,17 @@ DRAM 加载 KV，执行中的请求仍需要 NPU KV 空间。
 
 ## 11. 升级、回滚与卸载
 
-### 已有 rc2 A3 节点升级
+### 已有 rc2 A3 节点升级到 v0.34.0rc1
 
-保留现有生产模型、端口及 Memcache 配置。W4A8 DP4/TP4
-生产节点继续使用每 worker 16 GiB DRAM（256 GiB 总计）。
-备份 `config/dsv41.local.env`，将其中显式配置的 `DSV41_DP`、`DSV41_TP`
-均改为 4，`DSV41_HCCL_BUFFSIZE` 改为 1024，以采用新的默认值。
-无需重新下载 rc2 镜像或权重。
+按[升级方案](upgrade-v0.34.0rc1-optimized.md)的维护窗口步骤执行:旧目录改名保留,
+新代码放回原路径,`container.sh recreate` 重建容器。不要只执行 `container.sh up`,
+它会启动旧容器并因镜像不一致失败。
 
-维护窗口内停止 watchdog 和服务，更新项目源码后重新创建运行容器，
-使新的 0103 KV lookup 补丁与现有补丁序列一起应用到干净的源码基线。
-
-```bash
-bash scripts/watchdog.sh stop
-STOP=1 bash scripts/serve.sh
-bash scripts/container.sh recreate
-bash scripts/watchdog.sh start
-bash scripts/watchdog.sh status
-```
-
-如通过 systemd 管理 watchdog，先停止对应单元，升级后重新启动该单元。
-确认 /health 返回 200 后执行生成请求验收。DP4 日志分析使用
-`python3 scripts/analyze_serve_log.py --expected-ranks 4 <serve.log>`。
+DP4 日志分析使用 `python3 scripts/analyze_serve_log.py --expected-ranks 4 <serve.log>`。
 
 | 场景 | 操作 |
 |---|---|
-| 换镜像 tag | 先 `docker load` 新镜像，改 `DSV41_IMAGE`，`container.sh recreate`；补丁基线是 vllm-ascend `8fde6d4e3`，`up` 会在提交不一致时告警，`apply_patches.sh check` 暴露冲突 |
+| 换镜像 tag | 先 `docker load` 新镜像，改 `DSV41_IMAGE`，`container.sh recreate`；补丁基线是 vllm-ascend `f76408ca5`，`up` 会在提交不一致时告警，`apply_patches.sh check` 暴露冲突 |
 | 回滚补丁 | `bash scripts/apply_patches.sh revert --force`（在容器内的 git 树上执行，需 `up` 之后） |
 | 换权重 | 保持路径不变；换路径等于一次完整冷启动，并需 `container.sh recreate`（挂载变了） |
 | 卸载 | `bash scripts/kill_vllm.sh`；`systemctl disable --now dsv41-container`；`bash scripts/container.sh down && docker rm dsv41`；按需删除 `/data/dsv41`、`/run/dsv41` |
@@ -454,11 +439,11 @@ bash scripts/container.sh status
 
 ## 13. 上线检查清单
 
-- [ ] `docker images` 能看到 `quay.io/ascend/vllm-ascend:v0.30.0rc2-a3`
+- [ ] `docker images` 能看到 `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
 - [ ] `config/dsv41.local.env`：`DSV41_RUNTIME=docker`、模型路径、**强随机** `DSV41_API_KEY`、`DSV41_PID_DIR=/run/dsv41`
-- [ ] `container.sh up` 输出 `vllm-ascend 提交 8fde6d4e3 与补丁基线一致` 与 `✅ 容器就绪`
+- [ ] `container.sh up` 输出 `vllm-ascend 提交 f76408ca5 与补丁基线一致` 与 `✅ 容器就绪`
 - [ ] **Gate 1**：`make probe` → `npu_count 16`
-- [ ] `apply_patches.sh verify` 显示 6 个 gate 默认值均为 1；`doctor.sh` 无 ❌
+- [ ] `apply_patches.sh verify` 通过；`doctor.sh` 无 ❌
 - [ ] 旧模型已由你手动停止，HBM 已释放，端口空闲
 - [ ] **Gate 2**：`/health` = 200，`/v1/models` 列出 `dsv41`
 - [ ] **Gate 3**：`tests/smoke_test.py` PASS；`usage.prompt_tokens_details.cached_tokens` 在重复前缀上 > 0

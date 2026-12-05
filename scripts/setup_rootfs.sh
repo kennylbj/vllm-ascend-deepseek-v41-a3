@@ -6,7 +6,9 @@
 # whiteouts are honoured, and execute bits lost by the extraction are restored.
 #
 # Default image:
-#   quay.nju.edu.cn/ascend/vllm-ascend:v0.30.0rc2-a3   (linux/arm64)
+#   quay.nju.edu.cn/ascend/vllm-ascend:v0.34.0rc1-a3   (linux/arm64)
+# The native rootfs runtime has not been validated on v0.34.0rc1; production
+# uses DSV41_RUNTIME=docker.
 #
 # Usage:
 #   bash scripts/setup_rootfs.sh                 # extract to $DSV41_ROOTFS
@@ -15,8 +17,8 @@
 #   bash scripts/setup_rootfs.sh --force         # re-apply every layer
 #
 # Overrides:
-#   DSV41_ROOTFS=/cache/dsv41-rc2-rootfs
-#   REGISTRY=quay.nju.edu.cn REPO=ascend/vllm-ascend TAG=v0.30.0rc2-a3
+#   DSV41_ROOTFS=/cache/dsv41-v034rc1-rootfs
+#   REGISTRY=quay.nju.edu.cn REPO=ascend/vllm-ascend TAG=v0.34.0rc1-a3
 # =============================================================================
 set -Eeuo pipefail
 
@@ -32,7 +34,7 @@ fi
 
 REGISTRY=${REGISTRY:-quay.nju.edu.cn}
 REPO=${REPO:-ascend/vllm-ascend}
-TAG=${TAG:-v0.30.0rc2-a3}
+TAG=${TAG:-v0.34.0rc1-a3}
 ROOTFS=${ROOTFS:-$DSV41_ROOTFS}
 LAYERS_DIR=${LAYERS_DIR:-${ROOTFS}.layers}
 KEEP_LAYERS=0

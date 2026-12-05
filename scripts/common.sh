@@ -46,7 +46,7 @@ rm -f "$_dsv41_env_backup"
 unset _dsv41_cfg _dsv41_env_backup
 
 # ---- paths -----------------------------------------------------------------
-: "${DSV41_ROOTFS:=/cache/dsv41-rc2-rootfs}"
+: "${DSV41_ROOTFS:=/cache/dsv41-v034rc1-rootfs}"
 : "${DSV41_MODEL:=$DSV41_PROJECT_ROOT/models/DeepSeek-V4.1-Flash-1017-w8a8}"
 : "${DSV41_RESULTS:=$DSV41_PROJECT_ROOT/logs}"
 : "${DSV41_LOG_DIR:=$DSV41_PROJECT_ROOT/logs}"
@@ -76,7 +76,7 @@ unset _dsv41_cfg _dsv41_env_backup
 #         image (scripts/container.sh). Works on older hosts such as Kylin V10
 #         (glibc 2.28) and needs no registry access.
 : "${DSV41_RUNTIME:=native}"
-: "${DSV41_IMAGE:=quay.io/ascend/vllm-ascend:v0.30.0rc2-a3}"
+: "${DSV41_IMAGE:=quay.io/ascend/vllm-ascend:v0.34.0rc1-a3}"
 : "${DSV41_CONTAINER:=dsv41}"
 : "${DSV41_STATE_DIR:=$DSV41_PROJECT_ROOT/state}"
 # Identifies the processes of this deployment (see "process scoping" below).

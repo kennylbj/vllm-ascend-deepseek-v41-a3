@@ -8,7 +8,6 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -19,20 +18,9 @@ from pathlib import Path, PurePosixPath
 
 PATCHES = Path(__file__).resolve().parent / "patches"
 ASCEND = "vllm-ascend"
-ASCEND_SERIES = PATCHES / "vllm-ascend-v41-rc2"
-VLLM_SERIES = PATCHES / "vllm-ced6857af"
-ENV_GATES = tuple("VLLM_ASCEND_" + name for name in (
-    "ROPE_INDEX_SELECT", "V41_TRITON_SLOT_MAPPING", "V41_MOE_MASK_RANGE",
-    "V41_O_PROJ_2D", "V41_QLI_NO_CANDIDATE", "V41_ENGRAM_WKV_TP",
-))
-MODULE_GATES = {
-    "vllm_ascend/models/deepseek_v41/engram/layer.py": "V41_ENGRAM_WKV_TP",
-    "vllm_ascend/models/deepseek_v41/model.py": "V41_ENGRAM_WKV_TP",
-    "vllm_ascend/models/deepseek_v41/indexer.py": "V41_QLI_NO_CANDIDATE",
-    "vllm_ascend/ops/fused_moe/token_dispatcher.py": "V41_MOE_MASK_RANGE",
-}
-ENV_FILE = "vllm_ascend/envs.py"
-GATE_FILES = (ENV_FILE, *MODULE_GATES)
+ASCEND_SERIES = PATCHES / "vllm-ascend-v0.34.0rc1"
+VLLM_SERIES = PATCHES / "vllm-62d4bc3"
+ASCEND_MARK = "vllm_ascend/__init__.py"
 MARKER_DIR = ".patches-applied.d"
 
 
@@ -132,41 +120,11 @@ def checkout_files(root, head, paths, dest):
         atomic_write(source_path(dest, name), data, int(mode, 8) & 0o777)
 
 
-def gate_updates(root, *, required):
-    rules = {
-        ENV_FILE: [(r'(_strict_binary_env\(\s*"{}")(?:\s*,\s*"[01]")?\s*\)', gate)
-                   for gate in ENV_GATES],
-    }
-    for name, gate in MODULE_GATES.items():
-        rules[name] = [(r'(os\.environ\.get\(\s*"{}")(?:\s*,\s*"[01]")?\s*\)',
-                        "VLLM_ASCEND_" + gate)]
-    updates = {}
-    for name, patterns in rules.items():
-        path = source_path(root, name)
-        data = path.read_bytes() if path.is_file() else b""
-        updated = data.decode("utf-8")
-        for pattern, gate in patterns:
-            updated, count = re.subn(pattern.format(gate), r'\1, "1")', updated)
-            if required and not count:
-                raise PatchError("{} 缺少 gate {}".format(name, gate))
-        if updated.encode() != data:
-            updates[name] = updated.encode()
-    return updates
-
-
-def pin_gates(root, *, required):
-    for name, data in gate_updates(root, required=required).items():
-        path = source_path(root, name)
-        atomic_write(path, data, stat.S_IMODE(path.stat().st_mode))
-
-
 class Component:
-    def __init__(self, name, root, directory, *, required_gates=False):
+    def __init__(self, name, root, directory):
         self.name = name
         self.root = root.resolve()
         self.directory = directory
-        self.pin = name == ASCEND
-        self.required_gates = required_gates
         self.marker = self.root / MARKER_DIR
         self.manifest = self.marker / "manifest.json"
 
@@ -210,20 +168,15 @@ class Component:
             self.patches.append((name, data))
         if not self.series:
             raise PatchError("补丁序列为空: {}".format(self.directory))
-        self.patch_targets = self.paths.copy()
-        if self.pin:
-            self.paths.update(GATE_FILES)
 
     def check_record(self):
         if self.record["baseline"].get("head") != self.head:
             raise PatchError("源码基线已变更，请重建容器或重新解包 rootfs")
         targets = set(self.record["files"])
-        if self.record["series"] != self.series or not self.patch_targets <= targets <= self.paths:
+        if self.record["series"] != self.series or targets != self.paths:
             raise PatchError("补丁序列已变更，请 revert --force 后重新应用，或重建源码树")
         if self.record["files"] != file_state(self.root, targets):
             raise PatchError("已安装源码与补丁记录不一致，请重建或显式回滚")
-        if self.pin and gate_updates(self.root, required=self.required_gates):
-            raise PatchError("Ascend gate 默认值应为 1")
 
     def apply_patch(self, root, name, data):
         if self.head is not None:
@@ -269,19 +222,6 @@ class Component:
                     raise PatchError("{} 写入了未记录的路径: {}".format(name, path.relative_to(scratch)))
             if file_state(scratch, self.paths) == self.before:
                 start = index
-        targets = self.patch_targets.copy()
-        if self.pin:
-            updates = gate_updates(scratch, required=self.required_gates)
-            targets.update(updates)
-            # Recognize interruption during gate pinning as well as legacy trees
-            # whose final patch was installed with all defaults already pinned.
-            if self.head is not None and start is None:
-                unpinned = file_state(scratch, self.paths)
-                if all(self.before[name] == value or (
-                    name in updates and self.before[name] == [sha(updates[name]), value[1]]
-                ) for name, value in unpinned.items()):
-                    start = len(self.patches)
-            pin_gates(scratch, required=self.required_gates)
         final = file_state(scratch, self.paths)
         if self.before == final:
             start = len(self.patches)
@@ -290,7 +230,7 @@ class Component:
         self.start = start
         self.expected = {
             "version": 1, "component": self.name, "baseline": baseline,
-            "series": self.series, "files": {name: final[name] for name in targets},
+            "series": self.series, "files": final,
         }
         if start == len(self.patches) and self.before == final:
             return "源码已应用，运行 apply 写入校验记录"
@@ -301,8 +241,6 @@ class Component:
             raise PatchError("预检后源码已变化，请重试")
         for name, data in self.patches[self.start:]:
             self.apply_patch(self.root, name, data)
-        if self.pin:
-            pin_gates(self.root, required=self.required_gates)
         self.record = self.expected
         self.check_record()
 
@@ -356,7 +294,7 @@ def main():
     workspace = args.rootfs / "vllm-workspace"
     if args.src or args.patch_dir:
         source = args.src or workspace / ASCEND
-        if (source / ENV_FILE).is_file():
+        if (source / ASCEND_MARK).is_file():
             name = ASCEND
         elif (source / "vllm/__init__.py").is_file():
             name = "vllm"
@@ -366,7 +304,7 @@ def main():
         components = [Component(name, source, args.patch_dir or default_series)]
     else:
         components = [
-            Component(ASCEND, workspace / ASCEND, ASCEND_SERIES, required_gates=True),
+            Component(ASCEND, workspace / ASCEND, ASCEND_SERIES),
             Component("vllm", workspace / "vllm", VLLM_SERIES),
         ]
     label = args.action

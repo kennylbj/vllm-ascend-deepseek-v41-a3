@@ -17,7 +17,7 @@ help:
 	@echo
 	@echo "  make setup           解包 rootfs（下载 OCI 镜像层；docker 运行时无需）"
 	@echo "  make patches         应用优化补丁（幂等）"
-	@echo "  make verify          校验补丁与 6 个 gate"
+	@echo "  make verify          校验补丁记录与源码"
 	@echo "  make serve           启动服务（后台）"
 	@echo "  make status          服务状态"
 	@echo "  make stop            停止服务（含残留清理）"

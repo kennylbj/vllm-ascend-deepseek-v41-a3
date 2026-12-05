@@ -46,7 +46,7 @@ $EDITOR config/dsv41.local.env
 `config/dsv41.local.env` 至少修改：
 
 ```bash
-DSV41_ROOTFS=/cache/dsv41-rc2-rootfs
+DSV41_ROOTFS=/cache/dsv41-v034rc1-rootfs
 DSV41_MODEL=/models/DeepSeek-V4.1-Flash-1017-w8a8
 DSV41_API_KEY=<长随机字符串>      # 生成: openssl rand -hex 32
 ```
@@ -85,6 +85,8 @@ du -sh models/DeepSeek-V4.1-Flash-1017-w8a8                                     
 
 ## 3. 解包 rootfs（无 docker）
 
+> native 路径尚未在 v0.34.0rc1 上验收;生产使用 docker 运行时(见 offline-deployment.md)。
+
 ```bash
 bash scripts/setup_rootfs.sh --dry-run     # 先看层列表与大小
 bash scripts/setup_rootfs.sh               # 下载 + 解包 + 修复执行位 + 校验
@@ -93,16 +95,16 @@ bash scripts/setup_rootfs.sh               # 下载 + 解包 + 修复执行位 +
 默认镜像：
 
 ```
-quay.nju.edu.cn/ascend/vllm-ascend:v0.30.0rc2-a3   (linux/arm64)
+quay.nju.edu.cn/ascend/vllm-ascend:v0.34.0rc1-a3   (linux/arm64)
 ```
 
 自定义：
 
 ```bash
-REGISTRY=quay.nju.edu.cn REPO=ascend/vllm-ascend TAG=v0.30.0rc2-a3 \
+REGISTRY=quay.nju.edu.cn REPO=ascend/vllm-ascend TAG=v0.34.0rc1-a3 \
   bash scripts/setup_rootfs.sh
 # 或
-bash scripts/setup_rootfs.sh --rootfs /cache/dsv41-rc2-rootfs --keep-layers
+bash scripts/setup_rootfs.sh --rootfs /cache/dsv41-v034rc1-rootfs --keep-layers
 ```
 
 脚本行为：
@@ -117,10 +119,10 @@ bash scripts/setup_rootfs.sh --rootfs /cache/dsv41-rc2-rootfs --keep-layers
 预期结果：
 
 ```bash
-du -sh /cache/dsv41-rc2-rootfs                  # ≈21G
-cat /cache/dsv41-rc2-rootfs/.dsv41-image
-ls /cache/dsv41-rc2-rootfs/usr/local/Ascend/    # cann-9.2.0 / driver / ...
-ls /cache/dsv41-rc2-rootfs/vllm-workspace/      # vllm / vllm-ascend
+du -sh /cache/dsv41-v034rc1-rootfs
+cat /cache/dsv41-v034rc1-rootfs/.dsv41-image
+ls /cache/dsv41-v034rc1-rootfs/usr/local/Ascend/    # cann-9.3.0.P257 / driver / ...
+ls /cache/dsv41-v034rc1-rootfs/vllm-workspace/      # vllm / vllm-ascend
 ```
 
 > **为什么不 `tar -x` 完事**：OCI 层用 whiteout 标记删除下层文件。忽略 whiteout
@@ -167,7 +169,7 @@ bash scripts/apply_patches.sh revert --force
 bash scripts/doctor.sh
 ```
 
-只读检查：架构/NPU、rootfs 与执行位、权重分片、补丁与 gate 默认值、端口、
+只读检查：架构/NPU、rootfs 与执行位、权重分片、补丁记录、端口、
 API key、磁盘与代理环境。失败项会给出对应修复入口；建议每次重启前执行。
 
 ## 6. 关键启动参数
@@ -191,10 +193,10 @@ API key、磁盘与代理环境。失败项会给出对应修复入口；建议�
 | `--compilation-config` | `FULL_DECODE_ONLY` + 37 桶 | decode 全图；含 6N 桶 |
 | `--engram-config` | `cpu_offload`, `dp_shared_memory` | 24 heads 不能整除 16 die |
 | `--additional-config` | CPU binding / 共享专家多流 / 关 npugraph_ex | 见下 |
-| `VLLM_USE_V2_MODEL_RUNNER` | 1 | Model Runner V2 |
+| `--prefix-cache-retention-interval` | 4096（`DSV41_PREFIX_CACHE_RETENTION_INTERVAL`） | 滑窗检查点保留间隔 |
+| `--no-swa-bounded-replay` | on | 关闭上游默认开启的有界重放 |
 | `HCCL_OP_EXPANSION_MODE` | AIV | 集合通信展开从 HOST 下沉到 Vector Core |
 | `HCCL_BUFFSIZE` | 1024 | HCCL 缓冲（MB） |
-| `LD_PRELOAD` | libjemalloc.so.2 | 降低长 decode 的分配器争用 |
 
 完整默认值与覆盖方式见 `scripts/serve.sh` 顶部与 `config/dsv41.env.example`。
 
@@ -204,12 +206,6 @@ DSpark 每个 decode step 处理 `num_reqs × (1 + K)` 个 token。K=5 时批大
 倍数，因此桶列表除了上游常用的 2 的幂，还必须补齐 `6N`：
 `6, 12, 18, 24, 30, 48, 54, 78, 102, 126, 150, 174, 192` 等。
 缺少这些桶时 draft 步骤会退回 eager 执行，推测解码收益大幅下降。
-
-### 为什么 gate 默认值必须是 1
-
-`VLLM_WORKER_MULTIPROC_METHOD=spawn` 的子进程不继承 `os.environ`。仅在 shell 里
-`export VLLM_ASCEND_V41_*` 不够——worker 内读到的是默认值 0。`apply_patches.sh`
-把 6 个 gate 的源码默认值固化为 1，启动脚本仍会 export 作为自文档与兜底。
 
 ---
 
@@ -342,7 +338,7 @@ sudo systemctl status dsv41-watchdog
 - [ ] `npu-smi info` 全部健康，启动前无残留 `VLLMWorker_DP`
 - [ ] 权重 142 个 shard 完整，`config.json` 可读
 - [ ] `setup_rootfs.sh` 校验通过，`.dsv41-image` 记录正确 digest
-- [ ] `make verify` 确认两个组件的补丁记录、源码和 Ascend gate 默认值一致
+- [ ] `make verify` 确认两个组件的补丁记录与源码一致
 - [ ] `scripts/doctor.sh` 无失败项
 - [ ] `DSV41_API_KEY` 已设置为强随机值
 - [ ] `/health` = 200，`tests/smoke_test.py` PASS

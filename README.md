@@ -5,15 +5,15 @@
 （如 Kylin V10）。rootfs、启动参数、优化补丁、watchdog、压测与排障脚本全部放在本仓库。
 
 > Native, reproducible deployment of **DeepSeek-V4.1-Flash-1017-w8a8** on one
-> 8-card Ascend A3 node with vLLM Ascend v0.30.0rc2 — no Docker, just an
+> 8-card Ascend A3 node with vLLM Ascend v0.34.0rc1 — no Docker, just an
 > extracted rootfs plus a hardened launcher.
 
 ---
 
 ## 特性
 
-- **原生 rootfs**：把 `quay.nju.edu.cn/ascend/vllm-ascend:v0.30.0rc2-a3`
-  (linux/arm64) 按 OCI 层直接拉取解包，容器镜像里的预编译算子、CANN 9.2.0、
+- **原生 rootfs**：把 `quay.nju.edu.cn/ascend/vllm-ascend:v0.34.0rc1-a3`
+  (linux/arm64) 按 OCI 层直接拉取解包(该路径尚未在本版本上验收)，容器镜像里的预编译算子、CANN 9.3.0、
   Python 3.12.13 原样复用，host NPU driver 直连；与机器上其它 vLLM 环境完全隔离。
 - **一键可复现**：manifest 解析、whiteout 处理、SHA-256 校验、执行位修复全部脚本化。
 - **离线 / 旧 glibc：docker 运行时**（`DSV41_RUNTIME=docker`）：直接使用本机已
@@ -22,11 +22,10 @@
   [`docs/offline-deployment.md`](docs/offline-deployment.md)。
 - **只清理自己的进程**：服务进程带有 `DSV41_PROC_TAG`，watchdog 重启、`STOP=1`、
   `kill_vllm.sh` 都只处理本部署，不会误杀同机其它 vLLM / NPU 任务。
-- **生产级启动参数**：DP4/TP4、HCCL 1024 MB、Model Runner V2、DSpark K=5、FULL_DECODE_ONLY
+- **生产级启动参数**：DP4/TP4、HCCL 1024 MB、DSpark K=5、FULL_DECODE_ONLY
   37 个 ACL graph 桶、默认 360448 上下文（可调至 1M）、prefix caching、
   `prompt_tokens_details`、Engram CPU offload。
-- **4 个已实测补丁 + 6 个优化 gate**：默认值固化进源码树，规避 spawn worker
-  不继承环境变量导致的静默失效。
+- **少量正确性补丁**：Memcache 查询异常处理、V4.1 prompt 编码安全等，应用记录可校验。
 - **前缀/ KV 感知路由**：external LB 模式下 DP0–DP3 各自监听独立端口，router 消费
   vLLM KV 事件，按最长 token 前缀把相同 system prompt / 长文档粘到同一 rank；
   默认的 `cost` 策略以 token 为单位给各 rank 打分（未命中 prompt + prefill 排队量 +
@@ -69,11 +68,11 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 |---|---|
 | 硬件 | 单机 8×Ascend 910C（A3，每卡 2 die → 16 device，64 GB HBM/die） |
 | 架构 / OS | aarch64 / Linux（Ascend 驱动 25.2.1） |
-| 镜像 | `quay.nju.edu.cn/ascend/vllm-ascend:v0.30.0rc2-a3` |
-| CANN | 9.2.0（镜像内 `/usr/local/Ascend/cann-9.2.0`） |
+| 镜像 | `quay.nju.edu.cn/ascend/vllm-ascend:v0.34.0rc1-a3` |
+| CANN | 9.3.0（镜像内 `/usr/local/Ascend/cann-9.3.0.P257`） |
 | Python | 3.12.13（镜像内） |
-| vLLM | 0.30.0 |
-| vLLM Ascend | 0.30.0rc2（`8fde6d4e3`） |
+| vLLM | 0.34.0（`62d4bc3`） |
+| vLLM Ascend | 0.34.0rc1（`f76408ca5`） |
 | torch / torch_npu | 2.10.0+cpu / 2.10.0.post7 |
 | transformers | 5.14.1 |
 | 权重 | `Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8`，W8A8_DYNAMIC，728 GB / 142 shard |
@@ -93,7 +92,7 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 │   ├── architecture.md          # 进程/端口/rootfs 隔离与请求链路
 │   ├── router.md                # external LB / KV 前缀感知路由
 │   ├── performance.md           # 实测数据、参数取舍、压测方法
-│   ├── patches.md               # 补丁与优化 gate 详解
+│   ├── patches.md               # 补丁说明与验收
 │   ├── troubleshooting.md       # 故障速查表
 │   └── api.md                   # OpenAI 兼容 API / SDK / Claude Code 接入
 ├── examples/
@@ -104,7 +103,7 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 │   ├── container.sh             # docker 运行时：创建/管理长驻容器（up/exec/shell/down…）
 │   ├── setup_rootfs.sh          # 拉取 OCI 镜像 → rootfs（处理 whiteout）
 │   ├── oci_extract.py           # 上述脚本的提取实现（仅标准库）
-│   ├── apply_patches.sh         # 应用补丁 + 固化 gate 默认值
+│   ├── apply_patches.sh         # 应用并校验补丁
 │   ├── doctor.sh                # 只读预检（硬件/rootfs/权重/补丁/端口）
 │   ├── serve.sh                 # 启停 / 状态
 │   ├── watchdog.sh              # 健康检查 + 自动重启
@@ -150,10 +149,10 @@ modelscope download --model Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8 \
 # 若用仓库内目录，请在 config/dsv41.local.env 设置：
 #   DSV41_MODEL=$PWD/models/DeepSeek-V4.1-Flash-1017-w8a8
 
-# 3) 解包 rc2-a3 rootfs（约 21 GB，自动处理 OCI whiteout）
+# 3) 解包 v0.34.0rc1-a3 rootfs（自动处理 OCI whiteout；该路径尚未在本版本上验收）
 bash scripts/setup_rootfs.sh
 
-# 4) 应用 4 个优化补丁（幂等）
+# 4) 应用补丁（幂等）
 bash scripts/apply_patches.sh apply
 bash scripts/apply_patches.sh verify
 
@@ -224,7 +223,7 @@ curl --noproxy '*' http://127.0.0.1:8021/v1/chat/completions \
 | [deployment.md](docs/deployment.md) | 从零到可服务的完整步骤与校验点（rootfs 直跑） |
 | [architecture.md](docs/architecture.md) | rootfs 隔离、DP/TP 进程拓扑、端口与 PID |
 | [performance.md](docs/performance.md) | 实测吞吐、显存模型、每个参数的收益与代价 |
-| [patches.md](docs/patches.md) | vLLM 与 Ascend 补丁、6 个 gate 和升级验收 |
+| [patches.md](docs/patches.md) | vLLM 与 Ascend 补丁和验收 |
 | [troubleshooting.md](docs/troubleshooting.md) | 症状 → 原因 → 修复 |
 | [api.md](docs/api.md) | OpenAI 兼容接口、SDK、Claude Code |
 

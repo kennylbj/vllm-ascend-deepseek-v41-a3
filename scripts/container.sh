@@ -26,7 +26,7 @@
 #   bash scripts/container.sh print-args   # same, one raw argument per line
 #
 # Settings (env or config/dsv41.local.env):
-#   DSV41_IMAGE=quay.io/ascend/vllm-ascend:v0.30.0rc2-a3   DSV41_CONTAINER=dsv41
+#   DSV41_IMAGE=quay.io/ascend/vllm-ascend:v0.34.0rc1-a3   DSV41_CONTAINER=dsv41
 #   DSV41_STATE_DIR      host dir for /root/.cache (compile caches) and /root/ascend (CANN logs)
 #   DSV41_DOCKER_PRIVILEGED=1   0 → explicit --device list instead of --privileged
 #   DSV41_DOCKER_EXTRA_ARGS     extra `docker run` words (no spaces inside a value)
@@ -51,7 +51,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_SKIP_PATCHES:=0}"
 : "${DSV41_HOST_ROOT:=}"
 # vllm-ascend commit the patch series was written against (informational check).
-: "${DSV41_EXPECT_VLLM_ASCEND_COMMIT:=8fde6d4e3}"
+: "${DSV41_EXPECT_VLLM_ASCEND_COMMIT:=f76408ca5}"
 
 HR="$DSV41_HOST_ROOT"
 RUN_ARGS=()

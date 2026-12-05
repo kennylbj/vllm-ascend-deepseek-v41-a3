@@ -152,6 +152,18 @@ unset PYTHONHOME
 export PYTHONPATH="$MOCK_DIR/modules"
 exec {shlex.quote(sys.executable)} "$@"
 """)
+        # serve.sh verifies the patch record through apply_patches.sh; the real
+        # check is covered by test_patch_install.py.
+        self.stub("python3", f"""#!/bin/bash
+if [[ "$1" == */patch_install.py ]]; then
+  printf '%s\n' "$@" > "$MOCK_DIR/verify.args"
+  [[ -f "$MOCK_DIR/patched" ]] && exit 0
+  echo "[verify] missing patch record" >&2
+  exit 1
+fi
+unset PYTHONHOME
+exec {shlex.quote(sys.executable)} "$@"
+""")
         modules = self.base / "modules"
         memcache = modules / "memcache_hybrid"
         memcache.mkdir(parents=True)
@@ -160,20 +172,17 @@ exec {shlex.quote(sys.executable)} "$@"
             dist = modules / f"{package}-1.3.0.dist-info"
             dist.mkdir()
             (dist / "METADATA").write_text(f"Name: {package}\nVersion: 1.3.0\n")
-        scheduler = modules / "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py"
-        scheduler.parent.mkdir(parents=True)
-        scheduler.write_text("class KVPoolScheduler:\n    def _process_new_request(self, request): pass\n")
-
         env = dict(self.env, DSV41_IN_CONTAINER="1", DSV41_ALLOW_MULTI="1",
                    DSV41_ROOTFS="/", DSV41_PYTHONHOME=str(self.base), DSV41_CANN_HOME=str(cann))
         command = ["bash", str(ROOT / "scripts/serve.sh")]
         result = run(command, env)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("缺少 0101-kvpool-mrv2-resume", result.stderr)
+        self.assertIn("补丁校验失败", result.stderr)
         self.assertFalse((self.base / "serve.args").exists())
+        self.assertEqual((self.base / "verify.args").read_text().splitlines()[1:],
+                         ["--rootfs", "/", "verify"])
 
-        scheduler.write_text("class KVPoolScheduler:\n    def _process_new_request(self, request):\n"
-                             "        self._preempted_req_ids.discard(request.req_id)\n")
+        (self.base / "patched").write_text("")
         self.assert_ok(run(command, env))
         done = self.base / "serve.done"
         deadline = time.monotonic() + 5
@@ -191,6 +200,8 @@ exec {shlex.quote(sys.executable)} "$@"
             },
         })
         self.assertIn("--enable-prefix-caching", args)
+        self.assertIn("--no-swa-bounded-replay", args)
+        self.assertEqual(args[args.index("--prefix-cache-retention-interval") + 1], "4096")
         seed, config_path, ld_path, hccl_buffsize = (self.base / "serve.env").read_text().splitlines()
         self.assertEqual(seed, "0")
         self.assertEqual(config_path, str(self.conf / "mmc-local.conf"))
@@ -200,7 +211,8 @@ exec {shlex.quote(sys.executable)} "$@"
         # Explicit deployment settings still override the defaults.
         done.unlink()
         overrides = dict(env, DSV41_DP="2", DSV41_TP="8",
-                         DSV41_HCCL_BUFFSIZE="768", HCCL_BUFFSIZE="200")
+                         DSV41_HCCL_BUFFSIZE="768", HCCL_BUFFSIZE="200",
+                         DSV41_PREFIX_CACHE_RETENTION_INTERVAL="None")
         self.assert_ok(run(command, overrides))
         deadline = time.monotonic() + 5
         while not done.exists() and time.monotonic() < deadline:
@@ -210,3 +222,11 @@ exec {shlex.quote(sys.executable)} "$@"
         self.assertEqual(args[args.index("--data-parallel-size") + 1], "2")
         self.assertEqual(args[args.index("--tensor-parallel-size") + 1], "8")
         self.assertEqual((self.base / "serve.env").read_text().splitlines()[-1], "768")
+        self.assertEqual(args[args.index("--prefix-cache-retention-interval") + 1], "None")
+
+        for overrides, message in (
+                ({"DSV41_USE_V2": "0"}, "DSV41_USE_V2=0 不再支持"),
+                ({"DSV41_EXTRA_SERVE_ARGS": "--swa-bounded-replay"}, "KV offload 与额外参数")):
+            result = run(command, dict(env, **overrides))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
