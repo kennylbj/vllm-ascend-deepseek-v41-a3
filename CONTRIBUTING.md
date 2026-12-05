@@ -24,7 +24,7 @@ and the small optimization patch series.
    git diff -- vllm_ascend/<path> > /tmp/new.patch
    ```
 
-4. Replace the relevant file under `scripts/patches/vllm-ascend-v41-rc2/`,
+4. Replace the relevant file under `scripts/patches/vllm-ascend-v0.34.0rc1/`,
    keeping upstream path prefixes (`a/vllm_ascend/...`, `b/vllm_ascend/...`).
 5. Update `series.conf` and `docs/patches.md` if the ordering or rationale
    changes.
@@ -32,7 +32,6 @@ and the small optimization patch series.
 
 Guidelines:
 
-- Prefer opt-in env gates over unconditional behaviour changes.
 - Every patch must have a measurable benefit or fix a correctness issue;
   otherwise drop it.
 - Keep patches small and rebase-friendly; upstream moves quickly.
@@ -58,7 +57,7 @@ Use an imperative subject line, for example:
 ```
 bench: add 8K acceptance-rate accounting
 fix(watchdog): do not restart while /health is warming up
-docs: explain why gate defaults are pinned to 1
+docs: explain why the lookup patch is mandatory
 ```
 
 ## License

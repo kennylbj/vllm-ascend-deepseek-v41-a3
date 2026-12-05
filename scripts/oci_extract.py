@@ -20,7 +20,7 @@ This script:
 Usage:
     python3 scripts/oci_extract.py \
         --registry quay.nju.edu.cn --repo ascend/vllm-ascend \
-        --tag v0.30.0rc2-a3 --target /cache/dsv41-rc2-rootfs
+        --tag v0.34.0rc1-a3 --target /cache/dsv41-v034rc1-rootfs
 
 Requires only the Python 3 standard library.
 """
@@ -254,7 +254,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--registry", default="quay.nju.edu.cn")
     ap.add_argument("--repo", default="ascend/vllm-ascend")
-    ap.add_argument("--tag", default="v0.30.0rc2-a3")
+    ap.add_argument("--tag", default="v0.34.0rc1-a3")
     ap.add_argument("--platform-arch", default="arm64")
     ap.add_argument("--platform-os", default="linux")
     ap.add_argument("--target", required=True, help="rootfs destination directory")

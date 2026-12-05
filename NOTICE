@@ -6,10 +6,8 @@ This product includes software developed by the vLLM project
 (https://github.com/vllm-project/vllm-ascend), both licensed under the
 Apache License, Version 2.0.
 
-The files under scripts/patches/vllm-ascend-v41-rc2/ are patches against
-vLLM Ascend v0.30.0rc2. They were originally derived from the CJYLZS
-DeepSeek-V4.1 reference repository and have been modified and validated in
-this deployment. All patched source files remain subject to the upstream
+The files under scripts/patches/ are patches against vLLM Ascend v0.34.0rc1
+and vLLM v0.34.0. All patched source files remain subject to the upstream
 Apache-2.0 license.
 
 DeepSeek-V4.1-Flash-1017-w8a8 model weights are published separately by

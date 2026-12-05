@@ -3,6 +3,35 @@
 All notable changes to this deployment project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+Upgrade to **vLLM Ascend v0.34.0rc1** (`f76408ca5`) with vLLM v0.34.0 (`62d4bc3`),
+CANN 9.3.0. Checked offline only; not yet run on an NPU. Cutover steps:
+`docs/upgrade-v0.34.0rc1-optimized.md`.
+
+### Changed
+
+- Default image and rootfs names are `v0.34.0rc1`. The native rootfs runtime is not
+  validated on this version.
+- Sliding-window prefix-cache checkpoints are sparse:
+  `DSV41_PREFIX_CACHE_RETENTION_INTERVAL=4096` (new). `serve.sh` also passes
+  `--no-swa-bounded-replay`; both differ from the upstream defaults.
+- `serve.sh` verifies the patch record before starting with KV offload.
+- `DSV41_USE_V2=0` is rejected: only Model Runner V2 remains.
+- `doctor.sh` checks the shards listed in the weight index instead of a fixed count.
+
+### Removed
+
+- Patches `0001`/`0002`/`0004`/`0005` and the six `VLLM_ASCEND_*` gates, including the
+  gate pinning in `patch_install.py`.
+- Patches `0101` and `0102` (covered upstream).
+- The jemalloc preload (upstream removed jemalloc from the image).
+
+### Patches kept, rewritten for the new base
+
+- A failed Memcache lookup counts as a miss; lookup metrics keep their names.
+- V4.1 prompt encoding safety; `reasoning_effort` low/high stay at 25/50.
+
 ## [0.3.0] — 2026-11-04
 
 Driven by the first production test (4 h of `serve_*.log`, a 10-minute router capture):

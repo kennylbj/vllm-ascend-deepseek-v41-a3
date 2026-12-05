@@ -24,7 +24,7 @@ tail -n 200 logs/serve_*.log
 | `Address already in use` | 旧 ApiServer/EngineCore 残留 | `bash scripts/kill_vllm.sh` |
 | `No module named vllm_ascend` | `PYTHONPATH` 顺序/路径错误 | 用 `serve.sh`；确认 rootfs 解包完整 |
 | 启动极慢或卡在权重加载 | NFS 抖动、页缓存不足、CPU 绑核冲突 | 本地盘 + 足够内存；确认 `free -g` |
-| `ASCEND_HOME_PATH` 相关错误 | 指向了 `ascend-toolkit/latest` 符号链接 | 指向具体目录 `cann-9.2.0`（`serve.sh` 已这样做） |
+| `ASCEND_HOME_PATH` 相关错误 | 指向了 `ascend-toolkit/latest` 符号链接 | 指向具体版本目录 `cann-9.3.0.P257`（`serve.sh` 已这样做） |
 
 ---
 
@@ -36,10 +36,9 @@ tail -n 200 logs/serve_*.log
 | 请求 401 | 服务启用了 `--api-key`，客户端未带 Bearer | 加 `Authorization: Bearer $DSV41_API_KEY` |
 | 请求 404 `model not found` | `model` 字段与 `--served-model-name` 不一致 | 必须完全一致：`dsv41` |
 | 输出乱码 | `--block-size` 不是 128 | 恢复 `DSV41_BLOCK_SIZE=128` |
-| 推理明显变慢，日志无报错 | gate 静默失效 / 图桶缺失 / draft 回退 eager | `apply_patches.sh verify`；检查图桶含 6N |
-| 日志出现 `Unknown vLLM environment variable` | spawn worker 不继承 env；gate 未固化默认值 | 重新 `apply_patches.sh apply` 并重启 |
+| 推理明显变慢，日志无报错 | 图桶缺失 / draft 回退 eager | 检查图桶含 6N |
+| 日志出现 `Unknown vLLM environment variable` | 环境或配置里残留了旧版的 `VLLM_*` 变量（如 rc2 的 gate） | 删掉该变量后重启 |
 | `apply_patches.sh status` 某些补丁显示冲突 | 补丁序列部分应用 / 手工改过目标文件 / 镜像版本不符 | `check` 定位；必要时 `revert --force` 后重新 apply |
-| `verify` 报 `model.py` gate 默认值 0 | Engram WKV TP 在 `layer.py` 与 `model.py` 各读一次，旧版固化逻辑漏了后者 | 重新运行 `apply_patches.sh apply`（已修复映射） |
 | 长请求偶发 OOM | KV cache 或激活峰值超出预算 | 降低 `DSV41_MAX_MODEL_LEN` / `MAX_NUM_SEQS` / `GPU_MEM_UTIL` |
 | watchdog 反复重启 | 服务确定性启动失败（权重损坏 / 补丁冲突 / 端口占用） | 先 `watchdog.sh stop`，手工 `serve.sh run` 看完整错误 |
 | `/metrics` 里推测解码计数为 0 | 未启用 DSpark / 指标尚未产生 | 确认 `--speculative-config` 与 warm-up 请求 |

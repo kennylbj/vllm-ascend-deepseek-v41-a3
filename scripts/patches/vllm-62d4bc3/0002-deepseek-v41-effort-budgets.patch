@@ -1,0 +1,18 @@
+diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek_v41_encoding.py
+index 1def743..9267438 100644
+--- a/vllm/tokenizers/deepseek_v41_encoding.py
++++ b/vllm/tokenizers/deepseek_v41_encoding.py
+@@ -243,9 +243,11 @@ REASONING_EFFORT_TEMPLATE = (
+     "Reasoning Effort: {budget} "
+     "(range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+ )
++# This deployment keeps its v0.30.0 budgets for low and high. Upstream and the
++# vendor reference use 50 and 75; drop this patch from series.conf to switch.
+ REASONING_EFFORT_MAPPINGS: Dict[str, int] = {
+-    "low": 50,
+-    "high": 75,
++    "low": 25,
++    "high": 50,
+     "xhigh": 75,
+     "max": 100,
+ }

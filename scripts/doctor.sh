@@ -178,8 +178,24 @@ fi
 section "权重"
 if [ -f "$DSV41_MODEL/config.json" ]; then
   ok "config.json: $DSV41_MODEL"
-  shards=$(find "$DSV41_MODEL" -maxdepth 1 -name 'quant_model_weights-*.safetensors' 2>/dev/null | wc -l)
-  if [ "$shards" -eq 142 ]; then ok "权重分片 142 个"; else warn "权重分片 ${shards} 个（参考值 142）"; fi
+  index="$DSV41_MODEL/quant_model_weights.safetensors.index.json"
+  if [ -f "$index" ]; then
+    shards=0
+    missing=0
+    while IFS= read -r shard; do
+      shards=$((shards + 1))
+      [ -f "$DSV41_MODEL/$shard" ] || missing=$((missing + 1))
+    done < <(grep -oE '"[^"]+\.safetensors"' "$index" | tr -d '"' | sort -u)
+    if [ "$shards" -eq 0 ]; then
+      bad "权重索引未列出任何分片: $index"
+    elif [ "$missing" -eq 0 ]; then
+      ok "权重索引引用的 ${shards} 个分片齐全"
+    else
+      bad "权重索引引用 ${shards} 个分片，缺少 ${missing} 个"
+    fi
+  else
+    bad "缺少权重索引: $index"
+  fi
 else
   bad "模型不存在: $DSV41_MODEL/config.json"
 fi
@@ -188,7 +204,7 @@ section "补丁"
 if { [ "$DSV41_RUNTIME" = "docker" ] && [ "$CONTAINER_RUNNING" = 1 ]; } \
    || { [ "$DSV41_RUNTIME" != "docker" ] && [ -f "$DSV41_ROOTFS/vllm-workspace/vllm-ascend/vllm_ascend/envs.py" ]; }; then
   if bash "$SELF_DIR/apply_patches.sh" verify >/dev/null 2>&1; then
-    ok "补丁与 gate 默认值正常"
+    ok "补丁校验通过"
   else
     warn "补丁状态异常，运行 bash scripts/apply_patches.sh status"
   fi

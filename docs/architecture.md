@@ -31,11 +31,11 @@ rootfs、补丁和启动参数，只改变 DP 的端口布局。
 
 | 内容 | 位置（rootfs 内） |
 |---|---|
-| CANN 9.2.0 | `/usr/local/Ascend/cann-9.2.0` |
+| CANN 9.3.0 | `/usr/local/Ascend/cann-9.3.0.P257` |
 | NPU driver 用户态库 | `/usr/local/Ascend/driver/lib64` |
 | Python 3.12.13 | `/usr/local/python3.12.13` |
-| vLLM 0.30.0 源码 + 预编译 rust/C 扩展 | `/vllm-workspace/vllm` |
-| vLLM Ascend 0.30.0rc2 源码 + `.so` | `/vllm-workspace/vllm-ascend` |
+| vLLM 0.34.0 源码 + 预编译 rust/C 扩展 | `/vllm-workspace/vllm` |
+| vLLM Ascend 0.34.0rc1 源码 + `.so` | `/vllm-workspace/vllm-ascend` |
 
 本方案默认不用容器运行时（`DSV41_RUNTIME=native`）。离线 / 旧 glibc 宿主改用
 `DSV41_RUNTIME=docker`：镜像里的二进制在宿主 glibc 2.28 上无法运行，所以服务跑在
@@ -64,7 +64,6 @@ native 运行时：
 | `PYTHONPATH` | CANN python/site-packages + vllm-ascend + vllm | 顺序不能反 |
 | `ASCEND_HOME_PATH` | `$ROOTFS/usr/local/Ascend/cann-*`（自动探测，可 `DSV41_CANN_HOME` 覆盖） | **必须用具体版本目录**，不能指向 `ascend-toolkit/latest` 符号链接，否则驱动的主机路径检查会失败 |
 | `LD_LIBRARY_PATH` | CANN lib64 / opskernel / nnengine / driver lib64 | 缺一不可 |
-| `LD_PRELOAD` | `libjemalloc.so.2` | 可选，显著降低长 decode 的分配器抖动 |
 
 ## 3. 请求链路
 

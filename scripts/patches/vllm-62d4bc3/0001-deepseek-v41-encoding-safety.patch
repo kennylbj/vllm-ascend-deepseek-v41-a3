@@ -1,11 +1,11 @@
 diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek_v41_encoding.py
+index e6befed..1def743 100644
 --- a/vllm/tokenizers/deepseek_v41_encoding.py
 +++ b/vllm/tokenizers/deepseek_v41_encoding.py
-@@ -167,7 +167,58 @@
- 
+@@ -180,6 +180,57 @@ def sort_tool_results_by_call_order(
  
  SYSTEM_SP_TOKEN = "<｜System｜>"
-+
+ 
 +# Split literal control tokens in text before tokenization. Image placeholders
 +# retain the tokenizer's existing validation.
 +_TURN_BOUNDARY_TOKENS = (
@@ -41,7 +41,7 @@ diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek
 +        value = msg.get(key)
 +        if isinstance(value, str):
 +            msg[key] = escape_control_tokens(value)
- 
++
 +    for blk in msg.get("content_blocks") or []:
 +        if not isinstance(blk, dict):
 +            continue
@@ -60,7 +60,7 @@ diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek
  tool_calls_block_name: str = " calls"
  tool_call_tag_name: str = " invoke"
  tool_parameter_tag_name: str = " parameter"
-@@ -281,9 +332,9 @@
+@@ -293,9 +344,9 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
              p_dsml_template.format(
                  dsml_token=dsml_token,
                  tool_parameter_tag_name=tool_parameter_tag_name,
@@ -72,24 +72,23 @@ diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek
              )
          )
  
-@@ -363,11 +414,9 @@
+@@ -395,10 +446,8 @@ def render_message(
              )
  
      elif role == "developer":
 -        assert content, f"Invalid message for role `{role}`: {msg}"
+-
+-        content_developer = USER_SP_TOKEN
+-        content_developer += content
 +        # Tools-only developer messages may omit text.
 +        content_developer = USER_SP_TOKEN + ("" if content is None else content)
  
--        content_developer = USER_SP_TOKEN
--        content_developer += content
--
          if tools:
              content_developer += "\n\n" + render_tools(tools)
-         if response_format:
-@@ -539,7 +588,9 @@
-     reasoning_effort: Union[str, int, None] = None,
- ) -> str:
-     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
+@@ -596,7 +645,9 @@ def encode_messages(
+             )
+         add_generation_prompt = False
+ 
 -    context = context if context else []
 +    # Sorting tool results mutates messages. Keep the caller's context intact,
 +    # just as merge_tool_messages does for messages below.
@@ -97,7 +96,7 @@ diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek
  
      # Preprocess: merge tool messages and sort tool results
      messages = merge_tool_messages(messages)
-@@ -550,6 +601,9 @@
+@@ -607,6 +658,9 @@ def encode_messages(
  
      full_messages = context + messages
  

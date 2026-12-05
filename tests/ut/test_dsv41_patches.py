@@ -1,10 +1,15 @@
-"""Acceptance tests for the patched rc2 source trees and a running A3 server."""
+"""Acceptance tests for the patched v0.34.0rc1 source trees and a running A3 server.
+
+Run inside the image after apply_patches.sh. Only ServingTest needs a server:
+    python -m unittest tests.ut.test_dsv41_patches.EncodingTest ...
+"""
 
 from copy import deepcopy
 import json
 import os
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 import unittest
 
@@ -22,62 +27,108 @@ TOOLS = [{
 }]
 
 
-class SlotMappingTest(unittest.TestCase):
-    def test_builder_across_shapes_and_steps(self):
-        import torch
-        import torch_npu  # noqa: F401
-        from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
-        from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+def lookup_config(port):
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_index=0),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector_extra_config={"lookup_rpc_port": str(port)}),
+    )
 
-        self.assertGreater(torch.npu.device_count(), 0, "A3 NPU required")
-        device = torch.device("npu:0")
-        spec = AscendMLAAttentionSpec(block_size=128, tokens_per_state=2, num_kv_heads=1,
-                                     head_size=512, dtype=torch.bfloat16)
-        config = SimpleNamespace(
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=1),
-            model_config=SimpleNamespace(hf_text_config={
-                "head_dim": 512, "index_topk": 512, "num_attention_heads": 64,
-            }),
-            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+
+class LookupRpcTest(unittest.TestCase):
+    """The scheduler-to-worker lookup RPC must degrade to a miss. No NPU needed."""
+
+    def setUp(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
+            LookupKeyClient, LookupKeyServer,
         )
-        for triton in (False, True):
-            builder = AscendDSAV41MetadataBuilder(
-                spec, [], config, device, build_query_metadata=False,
-                build_compressor_metadata=False,
-            )
-            builder._triton_slot_mapping = triton
-            shared = {}
-            cases = [
-                ([1, 131, -1, 259], [1, 3, 5, 7], 2, shared),
-                # A second padded shape can use the same group-local dict.
-                ([385, 387, 389, 513, 515, 517], [1, 2, 3, 5, 7, 9], 4, shared),
-                # A new step of the same shape carries different physical slots.
-                ([257, 259, -1, 769, 771, 773], [1, 3, 5, 7, 9, 11], 5, {}),
-            ]
-            for raw, positions, actual, group in cases:
-                with self.subTest(triton=triton, raw=raw, actual=actual):
-                    common = SimpleNamespace(
-                        slot_mapping=torch.tensor(raw, dtype=torch.int64, device=device),
-                        positions=torch.tensor(positions, dtype=torch.int64, device=device),
-                        query_start_loc=torch.tensor([0, actual], dtype=torch.int32, device=device),
-                        seq_lens=torch.tensor([32], dtype=torch.int32, device=device),
-                        block_table_tensor=torch.zeros((1, 1), dtype=torch.int32, device=device),
-                        num_input_tokens=len(raw),
-                        num_actual_tokens=actual,
-                        max_seq_len=32,
-                    )
-                    meta = builder.build(0, common, common_v41_metadata=group,
-                                         common_v41_batch_metadata={})
-                    # Independent eager reference for the ratio-2 layout.
-                    flat = [slot // 2 if i < actual and slot >= 0 and slot % 2 and pos % 2
-                            else -1 for i, (slot, pos) in enumerate(zip(raw, positions))]
-                    coords = [list(divmod(slot, 64)) if slot >= 0 else [-1, -1]
-                              for slot in flat]
-                    self.assertEqual(meta.flat_slot_mapping.cpu().tolist(), flat)
-                    self.assertEqual(meta.slot_mapping.cpu().tolist(), coords)
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult
+
+        class Worker:
+            fail = False
+
+            def lookup_scheduler(self, token_len, hashes, groups, use_layerwise=False, hbm_hit_tokens=0):
+                if self.fail:
+                    raise RuntimeError("injected store error")
+                return StoreLookupResult(token_len)
+
+        self.miss = StoreLookupResult(0)
+        self.hit = StoreLookupResult(256)
+        self.client_type = LookupKeyClient
+        self.port = 40000 + os.getpid() % 20000
+        self.worker = Worker()
+        self.server = LookupKeyServer(self.worker, lookup_config(self.port))
+        self.addCleanup(self.server.close)
+        self.client = LookupKeyClient(lookup_config(self.port))
+        self.addCleanup(self.client.close)
+
+    def lookup(self, client):
+        return client.lookup(256, [b"a" * 32, b"b" * 32], [0, 1])
+
+    def test_worker_error_is_a_miss_and_the_client_recovers(self):
+        self.assertEqual(self.lookup(self.client), self.hit)
+        self.worker.fail = True
+        self.assertEqual(self.lookup(self.client), self.miss)
+        self.assertFalse(self.client.closed)
+        self.worker.fail = False
+        self.assertEqual(self.lookup(self.client), self.hit)
+
+    def test_undecodable_reply_is_a_miss(self):
+        def reject(frames):
+            raise ValueError("injected decode error")
+
+        self.client.decoder = SimpleNamespace(decode=reject)
+        self.assertEqual(self.lookup(self.client), self.miss)
+        self.assertFalse(self.client.closed)
+
+    def test_missing_server_is_a_bounded_miss(self):
+        client = self.client_type(lookup_config(self.port + 1))
+        started = time.monotonic()
+        self.assertEqual(self.lookup(client), self.miss)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertTrue(client.closed)
+
+
+class LookupMetricsTest(unittest.TestCase):
+    def test_scheduler_stats_merge_with_worker_stats(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import AscendStoreKVConnectorStats
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+
+        scheduler = SimpleNamespace(lookup_count=2, lookup_seconds=0.5)
+        stats = BaseKVPoolScheduler.get_stats(scheduler)
+        self.assertEqual((scheduler.lookup_count, scheduler.lookup_seconds), (0, 0.0))
+        self.assertIsNone(BaseKVPoolScheduler.get_stats(scheduler))
+        worker = AscendStoreKVConnectorStats()
+        worker.record_operation("load_get", 0.01, 3)
+        reduced = worker.aggregate(stats).aggregate(
+            AscendStoreKVConnectorStats(data={"lookup_count": 2, "lookup_seconds": 0.1})).reduce()
+        self.assertEqual(reduced["ascend_store_lookup_count"], 4)
+        self.assertEqual(reduced["ascend_store_lookup_avg_ms"], 150.0)
+        self.assertEqual(reduced["ascend_store_load_get_keys"], 3)
+
+    def test_prometheus_counters_are_exported(self):
+        from prometheus_client import REGISTRY, Counter, Gauge, Histogram
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import AscendStorePromMetrics
+
+        metrics = AscendStorePromMetrics(
+            SimpleNamespace(kv_transfer_config=None),
+            {Gauge: Gauge, Counter: Counter, Histogram: Histogram}, ["engine"], {0: ["0"]})
+        metrics.observe({"lookup_count": 3, "lookup_seconds": 0.25}, engine_idx=0)
+        for name, value in (("count", 3), ("seconds", 0.25)):
+            self.assertEqual(REGISTRY.get_sample_value(
+                f"vllm:ascend_store_lookup_{name}_total", {"engine": "0"}), value)
 
 
 class EncodingTest(unittest.TestCase):
+    def test_effort_budgets_match_the_previous_deployment(self):
+        from vllm.tokenizers.deepseek_v41_encoding import encode_messages
+
+        for effort, budget in ((None, 50), ("low", 25), ("high", 50), ("xhigh", 75), ("max", 100), (30, 30)):
+            with self.subTest(effort=effort):
+                prompt = encode_messages([{"role": "user", "content": "q"}], "thinking",
+                                         reasoning_effort=effort)
+                self.assertIn(f"Reasoning Effort: {budget} (", prompt)
+
     def test_context_messages_and_decoded_tool_arguments(self):
         from vllm.tokenizers.deepseek_v41_encoding import (
             ASSISTANT_SP_TOKEN, SYSTEM_SP_TOKEN, encode_messages, escape_control_tokens,

@@ -1,0 +1,42 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/lookup_key.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/lookup_key.py
+index 02036ff..8235dbf 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/lookup_key.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/lookup_key.py
+@@ -70,6 +70,7 @@ class LookupKeyClient:
+             zmq.REQ,  # type: ignore[attr-defined]
+             bind=False,
+         )
++        self.socket.setsockopt(zmq.SNDTIMEO, 1000)  # type: ignore[attr-defined]
+         self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+         self._closed = False
+ 
+@@ -103,7 +104,16 @@ class LookupKeyClient:
+             self.close()
+             return StoreLookupResult(0)
+ 
+-        hit_length, boundaries = self.decoder.decode(resp)
++        # The REQ/REP exchange is complete here, so the socket stays usable.
++        # The scheduler does not catch lookup errors: report a miss instead.
++        if resp == [RESP_ERR]:
++            logger.warning("KV pool lookup failed in the worker; reporting 0 hit tokens")
++            return StoreLookupResult(0)
++        try:
++            hit_length, boundaries = self.decoder.decode(resp)
++        except Exception:
++            logger.exception("Invalid KV pool lookup response; reporting 0 hit tokens")
++            return StoreLookupResult(0)
+         return StoreLookupResult(hit_length, boundaries)
+ 
+     def reset(self) -> bool:
+@@ -216,4 +226,10 @@ class LookupKeyServer:
+             return
+         self._closed = True
+         self.running = False
+-        self.thread.join()
++        # A lookup stuck in the backend must not hang engine shutdown.
++        self.thread.join(timeout=5)
++        if self.thread.is_alive():
++            logger.warning(
++                "KV pool lookup server thread did not stop within 5 seconds; "
++                "the active lookup handler may still be running"
++            )

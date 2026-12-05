@@ -4,7 +4,6 @@ import difflib
 import hashlib
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
@@ -27,36 +26,18 @@ class PatchInstallTest(unittest.TestCase):
         shutil.copy2(ROOT / "Makefile", self.project)
         self.ascend = self.base / "vllm-workspace" / "vllm-ascend"
         self.vllm = self.base / "vllm-workspace" / "vllm"
-        self.ascend_patches = scripts / "patches" / "vllm-ascend-v41-rc2"
-        self.vllm_patches = scripts / "patches" / "vllm-ced6857af"
-        envs = "gates = {}\n"
-        patch = ROOT / "scripts/patches/vllm-ascend-v41-rc2/0001-envs-gates.patch"
-        additions = "\n".join(line[1:] for line in patch.read_text().splitlines()
-                              if line.startswith("+") and not line.startswith("+++"))
-        gates = re.findall(r'_strict_binary_env\(\s*"([^"]+)"', additions)
-        self.assertEqual(len(gates), 6)
-        self.env_file = self.ascend / "vllm_ascend/envs.py"
-        self.env_file.parent.mkdir(parents=True)
-        self.env_file.write_text(envs)
-        pinned = ''.join(f'    "{gate}": lambda: _strict_binary_env("{gate}"),\n'
-                         for gate in gates)
-        self.envs_with_gates = "gates = {\n" + pinned + "}\n"
-        for name, gate in {
-            "models/deepseek_v41/engram/layer.py": "ENGRAM_WKV_TP",
-            "models/deepseek_v41/model.py": "ENGRAM_WKV_TP",
-            "models/deepseek_v41/indexer.py": "QLI_NO_CANDIDATE",
-            "ops/fused_moe/token_dispatcher.py": "MOE_MASK_RANGE",
-        }.items():
-            path = self.ascend / "vllm_ascend" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('gate = os.environ.get("VLLM_ASCEND_V41_{}", "0")\n'.format(gate))
+        self.ascend_patches = scripts / "patches" / "vllm-ascend-v0.34.0rc1"
+        self.vllm_patches = scripts / "patches" / "vllm-62d4bc3"
+        self.lookup = self.ascend / "vllm_ascend/lookup.py"
+        self.lookup.parent.mkdir(parents=True)
+        self.lookup.write_text("lookup = 0\n")
         self.slot = self.ascend / "slot.py"
         self.slot.write_text("slot = 0\n")
         self.vllm.mkdir()
         self.encoder = self.vllm / "encode.py"
         self.encoder.write_text("text = 'original'\n")
-        self.make_patch(self.ascend_patches, "0001-gates.patch", "vllm_ascend/envs.py",
-                        envs, self.envs_with_gates)
+        self.make_patch(self.ascend_patches, "0001-lookup.patch", "vllm_ascend/lookup.py",
+                        "lookup = 0\n", "lookup = 1\n")
         self.make_patch(self.ascend_patches, "0002-slot.patch", "slot.py",
                         "slot = 0\n", "slot = 1\n")
         self.make_patch(self.vllm_patches, "0001-encoder.patch", "encode.py",
@@ -108,29 +89,21 @@ class PatchInstallTest(unittest.TestCase):
         self.assertEqual(marker.stat().st_mtime_ns, before)
         record = json.loads(marker.read_text())
         self.assertEqual(record["baseline"]["head"], self.git(self.ascend, "rev-parse", "HEAD"))
-        self.assertEqual(record["files"]["vllm_ascend/envs.py"][0],
-                         hashlib.sha256(self.env_file.read_bytes()).hexdigest())
-        self.assertEqual(self.env_file.read_text().count(', "1")'), 6)
+        self.assertEqual(sorted(record["files"]), ["slot.py", "vllm_ascend/lookup.py"])
+        self.assertEqual(record["files"]["vllm_ascend/lookup.py"][0],
+                         hashlib.sha256(self.lookup.read_bytes()).hexdigest())
+        self.assertEqual(self.lookup.read_text(), "lookup = 1\n")
         self.assertEqual(self.encoder.read_text(), "text = 'escaped'\n")
 
     def test_resumes_matching_legacy_prefix(self):
-        self.git(self.ascend, "apply", str(self.ascend_patches / "0001-gates.patch"))
-        old = self.record(self.ascend).with_name("0001-gates.patch.done")
+        self.git(self.ascend, "apply", str(self.ascend_patches / "0001-lookup.patch"))
+        old = self.record(self.ascend).with_name("0001-lookup.patch.done")
         old.parent.mkdir()
         old.write_text("old timestamp\n")
         result = self.patches("apply")
         self.assert_ok(result)
         self.assertIn("1/2", result.stdout)
         self.assert_ok(self.patches("verify"))
-
-    def test_resumes_interrupted_gate_pinning(self):
-        for patch in ("0001-gates.patch", "0002-slot.patch"):
-            self.git(self.ascend, "apply", str(self.ascend_patches / patch))
-        self.env_file.write_text(self.env_file.read_text().replace('"),', '", "1"),'))
-        self.assert_ok(self.patches("apply"))
-        self.assert_ok(self.patches("verify"))
-        module = self.ascend / "vllm_ascend/models/deepseek_v41/model.py"
-        self.assertIn(', "1")', module.read_text())
 
     def test_stale_legacy_marker_does_not_hide_old_patch(self):
         self.slot.write_text("slot = 99\n")
@@ -157,9 +130,9 @@ class PatchInstallTest(unittest.TestCase):
     def test_series_reorder_and_removal_require_explicit_revert(self):
         self.assert_ok(self.patches("apply"))
         series = self.ascend_patches / "series.conf"
-        series.write_text("0002-slot.patch\n0001-gates.patch\n")
+        series.write_text("0002-slot.patch\n0001-lookup.patch\n")
         self.assert_failed(self.patches("verify"), "补丁序列已变更")
-        series.write_text("0001-gates.patch\n")
+        series.write_text("0001-lookup.patch\n")
         (self.ascend_patches / "0002-slot.patch").unlink()
         outside = self.ascend / "unrelated.txt"
         outside.write_text("keep\n")
@@ -178,18 +151,6 @@ class PatchInstallTest(unittest.TestCase):
         self.assert_failed(self.patches("revert", "--force"), "Git 基线")
         self.assertEqual(self.slot.read_text(), "slot = 1\n")
 
-    def test_custom_revert_preserves_gate_file_it_did_not_change(self):
-        module = self.ascend / "vllm_ascend/models/deepseek_v41/model.py"
-        module.write_text("# no gate to pin\n")
-        self.git(self.ascend, "add", str(module))
-        self.git(self.ascend, "commit", "-qm", "custom module")
-        overrides = {"SRC": str(self.ascend), "PATCH_DIR": str(self.ascend_patches)}
-        self.assert_ok(self.patches("apply", **overrides))
-        module.write_text("# unrelated edit after apply\n")
-        self.assert_ok(self.patches("verify", **overrides))
-        self.assert_ok(self.patches("revert", "--force", **overrides))
-        self.assertEqual(module.read_text(), "# unrelated edit after apply\n")
-
     @unittest.skipUnless(shutil.which("patch"), "needs patch for extracted trees")
     def test_extracted_tree_single_component_override(self):
         shutil.rmtree(self.vllm / ".git")
@@ -200,6 +161,17 @@ class PatchInstallTest(unittest.TestCase):
         self.assert_failed(self.patches("revert", "--force", **overrides), "Git 基线")
         self.encoder.write_text("text = 'original'\n")
         self.assert_failed(self.patches("verify", **overrides), "源码与补丁记录不一致")
+
+
+class ShippedSeriesTest(unittest.TestCase):
+    def test_series_list_exactly_the_shipped_patches(self):
+        directories = sorted(p for p in (ROOT / "scripts/patches").iterdir() if p.is_dir())
+        self.assertEqual([p.name for p in directories], ["vllm-62d4bc3", "vllm-ascend-v0.34.0rc1"])
+        for directory in directories:
+            names = [line.strip() for line in
+                     (directory / "series.conf").read_text(encoding="utf-8").splitlines()
+                     if line.strip() and not line.startswith("#")]
+            self.assertEqual(names, sorted(p.name for p in directory.glob("*.patch")))
 
 
 if __name__ == "__main__":
