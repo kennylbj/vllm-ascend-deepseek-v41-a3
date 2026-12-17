@@ -147,7 +147,10 @@ class Component:
         self.paths = set()
         self.series = []
         names = set()
-        for line in (self.directory / "series.conf").read_text(encoding="utf-8").splitlines():
+        manifest = "series.conf"
+        if self.directory in (ASCEND_SERIES, VLLM_SERIES) and os.environ.get("DSV41_ORIGINAL_PATCHES") == "1":
+            manifest = "series.original.conf"
+        for line in (self.directory / manifest).read_text(encoding="utf-8").splitlines():
             name = line.strip()
             if not name or name.startswith("#"):
                 continue

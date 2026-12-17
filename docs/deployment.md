@@ -16,7 +16,7 @@
 | 架构 | aarch64 | `uname -m` |
 | NPU | 8×910C（16 die），驱动可用 | `npu-smi info` |
 | 权限 | root（或可访问 NPU 设备与 rootfs 目录） | `id -u` |
-| 磁盘 | 权重 ≈ 728 GB；rootfs ≈ 21 GB（外加 25 GB 临时空间） | `df -h /cache /models` |
+| 磁盘 | 1214 权重与重组预留 ≥700 GiB；rootfs ≈ 21 GB（外加 25 GB 临时空间） | `df -h /cache /models` |
 | 端口 | 8020–8025（external 模式）+ 5557–5560 未被占用 | `ss -ltnp \| grep -E ':(802[0-5]\|555[7-9]\|5560)'` |
 | 内存 | 建议 ≥ 1 TB（Engram CPU offload + 权重页缓存） | `free -g` |
 
@@ -47,7 +47,7 @@ $EDITOR config/dsv41.local.env
 
 ```bash
 DSV41_ROOTFS=/cache/dsv41-v034rc1-rootfs
-DSV41_MODEL=/models/DeepSeek-V4.1-Flash-1017-w8a8
+DSV41_MODEL=/cache/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend
 DSV41_API_KEY=<长随机字符串>      # 生成: openssl rand -hex 32
 ```
 
@@ -58,22 +58,7 @@ DSV41_API_KEY=<长随机字符串>      # 生成: openssl rand -hex 32
 
 ## 2. 准备权重
 
-权重发布页：ModelScope `Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8`
-（W8A8_DYNAMIC，142 个 `quant_model_weights-*.safetensors`，约 728 GB）。
-
-```bash
-pip install modelscope
-modelscope download --model Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8 \
-  --local_dir models/DeepSeek-V4.1-Flash-1017-w8a8
-```
-
-若 `DSV41_MODEL` 指向其它位置，把它复制/软链过去即可。校验：
-
-```bash
-ls models/DeepSeek-V4.1-Flash-1017-w8a8/config.json
-ls models/DeepSeek-V4.1-Flash-1017-w8a8/quant_model_weights-*.safetensors | wc -l   # 142
-du -sh models/DeepSeek-V4.1-Flash-1017-w8a8                                          # ≈728G
-```
+首选 ModelScope `x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend`。按 [README 的权重准备步骤](../README.md#准备权重) 下载、校验并重组 Engram。原生模板使用 `/cache/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，请把示例中的 `/data` 换为 `/cache/models`。兼容旧的 `Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8`，已部署时保留原路径。
 
 建议：
 
@@ -140,8 +125,8 @@ ls /cache/dsv41-v034rc1-rootfs/vllm-workspace/      # vllm / vllm-ascend
 ```bash
 bash scripts/apply_patches.sh status
 bash scripts/apply_patches.sh check
-bash scripts/apply_patches.sh apply
-bash scripts/apply_patches.sh verify
+bash scripts/apply_patches.sh --deployment apply
+bash scripts/apply_patches.sh --deployment verify
 ```
 
 `apply` 会预演并安装 vllm-ascend 与 vLLM 两套补丁。安装记录和源码相符时可重复执行。
@@ -186,13 +171,13 @@ API key、磁盘与代理环境。失败项会给出对应修复入口；建议�
 | `--data-parallel-multi-port-external-lb` | on | external 模式：supervisor 8020 + rank 8022–8025 |
 | `--kv-events-config` | ZMQ, `tcp://*:5557` | publisher 按 DP rank 自动偏移到 5557–5560 |
 | `--block-size` | 128 | V4.1 混合注意力要求；16 会导致输出乱码 |
-| `--quantization` | ascend | W8A8_DYNAMIC |
+| `--quantization` | ascend | 1214 混合 W4A8/W8A8 或 1017 W8A8 |
 | `--tokenizer-mode` | deepseek_v41 | V4.1 tokenizer |
 | `--reasoning-parser` / `--tool-call-parser` | deepseek_v41 | 输出 `reasoning_content` |
 | `--speculative-config` | `dspark`, K=5, `enforce_eager=false` | draft 模型入图 |
 | `--compilation-config` | `FULL_DECODE_ONLY` + 37 桶 | decode 全图；含 6N 桶 |
 | `--engram-config` | `cpu_offload`, `dp_shared_memory` | 24 heads 不能整除 16 die |
-| `--additional-config` | CPU binding / 共享专家多流 / 关 npugraph_ex | 见下 |
+| `--additional-config` | CPU binding / 共享专家多流 / 静态编译 | 关闭 SuperKernel 和 NPUGraph Ex |
 | `--prefix-cache-retention-interval` | 4096（`DSV41_PREFIX_CACHE_RETENTION_INTERVAL`） | 滑窗检查点保留间隔 |
 | `--no-swa-bounded-replay` | on | 关闭上游默认开启的有界重放 |
 | `HCCL_OP_EXPANSION_MODE` | AIV | 集合通信展开从 HOST 下沉到 Vector Core |
@@ -218,7 +203,7 @@ bash scripts/serve.sh
 STATUS=1 bash scripts/serve.sh
 ```
 
-首次启动约 **6 分钟**（权重加载 ≈5 分钟 + 引擎初始化/KV cache/图捕获 ≈1 分钟）。
+首次启动包括权重加载、静态编译和图捕获。请按[验收指南](performance-1214.md)核对实际时间。
 日志：
 
 ```bash
@@ -291,7 +276,7 @@ bash scripts/watchdog.sh status
 | 进程在但 `/health` 异常 | 宽限 180 s（加载/抖动），仍异常则重启 |
 | 进程消失 | 立即清理残留并重启 |
 | serve 进程在启动阶段退出 | 默认 120 s 内快速判定失败，冷却后重试 |
-| 重启后 3600 s 仍未就绪 | 冷却 120 s 后重试，不放弃 |
+| 重启后仍未就绪，静态编译默认等待 7200 s，关闭时默认 3600 s | 开启静态编译时取 `DSV41_STARTUP_TIMEOUT` 和 `DSV41_STATIC_STARTUP_TIMEOUT` 的较大值。超时后冷却 120 s 再试 |
 
 日志：`logs/watchdog.log`（10 MB 轮转，保留 5 份）。
 PID：`<DSV41_PID_DIR>/dsv41_watchdog.pid`、`<DSV41_PID_DIR>/dsv41_serve.pid`
@@ -336,7 +321,7 @@ sudo systemctl status dsv41-watchdog
 ## 10. 上线检查清单
 
 - [ ] `npu-smi info` 全部健康，启动前无残留 `VLLMWorker_DP`
-- [ ] 权重 142 个 shard 完整，`config.json` 可读
+- [ ] 权重索引引用文件完整，1214 的 Engram 已重组，`config.json` 可读
 - [ ] `setup_rootfs.sh` 校验通过，`.dsv41-image` 记录正确 digest
 - [ ] `make verify` 确认两个组件的补丁记录与源码一致
 - [ ] `scripts/doctor.sh` 无失败项

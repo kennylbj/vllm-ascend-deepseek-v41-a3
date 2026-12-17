@@ -62,10 +62,10 @@ setup:
 	bash $(ROOT)/scripts/setup_rootfs.sh
 
 patches:
-	bash $(ROOT)/scripts/apply_patches.sh apply
+	bash $(ROOT)/scripts/apply_patches.sh --deployment apply
 
 verify:
-	bash $(ROOT)/scripts/apply_patches.sh verify
+	bash $(ROOT)/scripts/apply_patches.sh --deployment verify
 
 serve:
 	bash $(ROOT)/scripts/serve.sh

@@ -1,5 +1,5 @@
 [Unit]
-Description=DeepSeek-V4.1-Flash-1017 w8a8 (vLLM Ascend A3, container runtime + watchdog)
+Description=DeepSeek-V4.1-Flash (1214 W4A8 / 1017 W8A8) (vLLM Ascend A3, container runtime + watchdog)
 Documentation=file:///opt/vllm-ascend-deepseek-v41-a3/docs/offline-deployment.md
 # No network-online.target: this unit is meant for air-gapped nodes.
 After=docker.service

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import json
 import math
 import re
 import statistics
@@ -371,6 +372,59 @@ def render(rep):
     return "\n".join(out)
 
 
+def startup_report(lines, buckets=32):
+    """One launch per file. Per-rank compiler warnings are not compile jobs."""
+    phase = "model"
+    starts, seconds, blocks, hits, captures = collections.Counter(), {}, {}, {}, {}
+    events = collections.Counter()
+    packages = set()
+    for line in lines:
+        if "Capturing dspark CUDA graphs" in line:
+            phase = "draft"
+        if "[op_compiler] static kernel compile start" in line:
+            starts[phase] += 1
+        for marker, name in (
+            ("[op_compiler] static kernel compile success", "compile_ok"),
+            ("Static kernel cache hit", "package_hits"),
+            ("[v41-sk] saved", "saved"), ("[v41-sk] reload-failed", "failed"),
+            ("ACL graph replay is active", "replay"),
+        ):
+            if marker in line:
+                events[name] += 1
+        match = re.search(r"generate run package (\S+\.run) success", line)
+        if match:
+            packages.add(match[1])
+        match = re.search(r"Capturing (dspark )?CUDA graphs .*?100%.*?(\d+)/\d+ \[(\d+):(\d+)(?::(\d+))?<", line)
+        if match:
+            key = "draft" if match[1] else "model"
+            elapsed = int(match[3]) * 60 + int(match[4])
+            seconds[key] = elapsed if match[5] is None else elapsed * 60 + int(match[5])
+        match = re.search(r"Worker_DP(\d+)_TP(\d+).*?num_blocks: (\d+)", line)
+        if match:
+            blocks[match[1] + "/" + match[2]] = int(match[3])
+        match = re.search(r"\[v41-sk\] hit rank=(\d+) key=(\w+)", line)
+        if match:
+            hits[int(match[1])] = match[2]
+        match = re.search(r"\[v41-sk\] captured rank=(\d+) model=(\d+) draft=(\d+) compiler_calls=(\d+)", line)
+        if match:
+            captures[int(match[1])] = (int(match[2]), int(match[3]), int(match[4]))
+        match = re.search(r"\[v41-sk\] (miss|bypass|skipped) reason=([\w:-]+)", line)
+        if match:
+            events[match[1] + ":" + match[2]] += 1
+    complete = (set(hits) == set(captures) == set(range(16))
+                and len(set(hits.values())) == 1
+                and set(captures.values()) == {(buckets, buckets, 0)}
+                and not starts and not packages and not events["compile_ok"] and not events["package_hits"]
+                and not any(key.startswith(("miss:", "bypass:", "skipped:")) for key in events)
+                and not events["failed"] and events["replay"] > 0)
+    return dict(model_compiles=starts["model"], draft_compiles=starts["draft"],
+                new_packages=len(packages), capture_seconds=seconds, blocks=blocks,
+                compiler_calls_by_rank={rank: row[2] for rank, row in captures.items()},
+                snapshot_keys=sorted(set(hits.values())),
+                hit_ranks=len(hits), captured_ranks=len(captures),
+                snapshot_verified=complete, events=dict(events))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("log", nargs="+", help="serve log file(s)")
@@ -386,7 +440,14 @@ def main(argv=None):
     ap.add_argument("--kv-tokens", type=int, default=None,
                     help="KV cache tokens per rank (default: parsed from the log's 'KV cache size' line)")
     ap.add_argument("--expected-ranks", type=int, help="expected DP size")
+    ap.add_argument("--startup", action="store_true", help="startup evidence per file (JSON)")
+    ap.add_argument("--buckets", type=int, choices=(15, 32), default=32)
     args = ap.parse_args(argv)
+    if args.startup:
+        for path in args.log:
+            with open(path, errors="replace") as fh:
+                print(json.dumps(startup_report(fh, args.buckets), sort_keys=True))
+        return 0
 
     def lines():
         for path in args.log:

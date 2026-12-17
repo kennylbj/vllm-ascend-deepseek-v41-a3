@@ -1,0 +1,383 @@
+diff --git a/vllm_ascend/compilation/static_kernel.py b/vllm_ascend/compilation/static_kernel.py
+--- a/vllm_ascend/compilation/static_kernel.py
++++ b/vllm_ascend/compilation/static_kernel.py
+@@ -68,6 +68,13 @@
+
+
+ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config: AscendCompilationConfig) -> None:
++    from vllm_ascend.compilation import v41_snapshot
++
++    if v41_snapshot.loaded:
++        forward_fn(CUDAGraphMode.NONE)
++        torch.npu.synchronize()
++        return
++
+     from npugraph_ex._acl_concrete_graph.static_kernel import compile_static_kernel
+
+     options = {
+@@ -85,6 +92,7 @@
+         forward_fn(CUDAGraphMode.NONE)
+         torch.npu.synchronize()
+
++    v41_snapshot.compiler_calls += 1
+     compile_static_kernel(collect, config=options)
+     if not forward_started:
+         logger.warning("Static kernel compilation skipped operator collection. Running ordinary graph warmup.")
+@@ -93,6 +101,13 @@
+
+ def release_static_kernels() -> None:
+     """Release installed kernels after all participating workers have released their graphs."""
++    from vllm_ascend.compilation import v41_snapshot
++
++    if v41_snapshot.loaded:
++        # The snapshot is shared and never owned by the temporary installer.
++        v41_snapshot.loaded = False
++        return
++
+     from npugraph_ex._acl_concrete_graph.static_kernel import uninstall_static_kernel
+
+     uninstall_static_kernel()
+diff --git a/vllm_ascend/compilation/v41_snapshot.py b/vllm_ascend/compilation/v41_snapshot.py
+new file mode 100644
+--- /dev/null
++++ b/vllm_ascend/compilation/v41_snapshot.py
+@@ -0,0 +1,297 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Single-node A3 snapshot protocol for V2 graph warmup (torch_npu 2.10)."""
++
++import datetime
++import fcntl
++import hashlib
++import json
++import os
++import tempfile
++import time
++from collections import Counter
++from contextlib import contextmanager
++from pathlib import Path
++from shutil import copytree
++
++import torch
++import torch.distributed as dist
++import torch_npu
++from vllm import envs
++from vllm.distributed.parallel_state import get_world_group
++from vllm.logger import init_logger
++
++from vllm_ascend.ascend_config import get_ascend_config
++from vllm_ascend.compilation.static_kernel import STATIC_KERNEL_BLACKLIST
++from vllm_ascend.device.device_config import get_ascend_device_type
++from vllm_ascend.device.hardware import AscendDeviceType
++
++logger = init_logger(__name__)
++loaded = False
++warmups = Counter()
++compiler_calls = 0
++CONFIG = "static_kernel/ai_core/config.ini"
++
++
++def _json(value):
++    return json.dumps(value, sort_keys=True, separators=(",", ":"))
++
++
++def _hash(path):
++    with path.open("rb") as f:
++        return hashlib.file_digest(f, "sha256").hexdigest()
++
++
++def _inventory(root):
++    files = {}
++    if root.is_symlink():
++        raise ValueError("symlink root")
++    for path in root.rglob("*"):
++        if path.is_symlink() or not (path.is_dir() or path.is_file()):
++            raise ValueError("unsafe package entry")
++        name = path.relative_to(root).as_posix()
++        if path.is_file() and name not in ("manifest.json", ".complete"):
++            files[name] = _hash(path)
++    if CONFIG not in files or not (root / CONFIG).stat().st_size or len(files) < 2:
++        raise ValueError("incomplete installation")
++    return files
++
++
++def _validate(path, meta):
++    try:
++        if not path.exists():
++            return "absent"
++        files = _inventory(path)
++        expected = _json({"meta": meta, "files": files}).encode()
++        digest = hashlib.sha256(expected).hexdigest()
++        if (path / "manifest.json").read_bytes() == expected and (path / ".complete").read_text() == digest:
++            return digest
++    except (OSError, ValueError):
++        pass
++    return "invalid"
++
++
++def _publish(src, path, meta):
++    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++    with (path.parent / ".publish.lock").open("a") as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        status = _validate(path, meta)
++        if status not in ("absent", "invalid"):
++            return
++        with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
++            tmp = Path(scratch) / "snapshot"
++            copytree(src, tmp, symlinks=True)
++            files = _inventory(tmp)
++            raw = _json({"meta": meta, "files": files}).encode()
++            (tmp / "manifest.json").write_bytes(raw)
++            (tmp / ".complete").write_text(hashlib.sha256(raw).hexdigest())
++            if status == "invalid":
++                path.rename(path.with_name(f"{path.name}.bad-{time.time_ns()}"))
++            tmp.rename(path)
++        logger.info("[v41-sk] saved key=%s files=%d", path.name, len(files))
++
++
++def _metadata(config, sk):
++    graph = config.compilation_config
++    spec = config.speculative_config
++    parallel = config.parallel_config
++    model = config.model_config
++    opts = get_ascend_config().ascend_compilation_config
++    sizes = list(graph.decode_cudagraph_capture_request_sizes or [])
++    root = Path(os.environ["VLLM_ASCEND_STATIC_KERNEL_INSTALL_CACHE_DIR"])
++    if (
++        get_ascend_device_type() != AscendDeviceType.A3
++        or (parallel.data_parallel_size, parallel.tensor_parallel_size, parallel.pipeline_parallel_size) != (4, 4, 1)
++        or os.environ.get("LOCAL_WORLD_SIZE") != "16"
++        or model.quantization != "ascend"
++        or "DeepseekV41ForCausalLM" not in (model.hf_config.architectures or [])
++        or spec is None or spec.method != "dspark" or spec.enforce_eager
++        or getattr(spec, "enable_adaptive_verification", False)
++        or graph.cudagraph_mode.name != "FULL_DECODE_ONLY"
++        or graph.cudagraph_num_of_warmups != 1 or not sizes
++        or opts.enable_super_kernel or opts.enable_npugraph_ex
++        or not sk._use_process_isolation
++        or not callable(getattr(torch_npu.npu, "_aclnn_reselect_static_kernel_with_path", None))
++        or not all(hasattr(sk, k) for k in (
++            "_installed_run_pkgs", "_install_run_packages", "_owns_install_path",
++            "_current_install_path", "_fx_func_run", "get_op_hash",
++        ))
++        or root != Path.cwd() / "static_kernel_install_cache"
++    ):
++        raise ValueError("unsupported-runtime")
++    return {
++        "format": 1, "root": str(root), "torch": str(torch.__version__),
++        "torch_npu": str(torch_npu.__version__), "compiler": _hash(Path(sk.__file__)),
++        "driver": _hash(Path("/usr/local/Ascend/driver/version.info")),
++        "cann": str(torch_npu.npu.utils.get_cann_version()),
++        "device": str(torch_npu.npu.get_device_name()),
++        "deterministic": torch.are_deterministic_algorithms_enabled(),
++        "level": int(torch_npu.npu._get_deterministic_level()),
++        "blacklist": sorted(STATIC_KERNEL_BLACKLIST),
++        "model": model.model, "dtype": str(model.dtype), "quantization": model.quantization,
++        "tp": 4, "dp": 4, "pp": 1, "ep": parallel.enable_expert_parallel,
++        "block_size": config.cache_config.block_size, "kv_dtype": str(config.cache_config.cache_dtype),
++        "mode": graph.cudagraph_mode.name, "decode": sizes,
++        "prefill": list(graph.prefill_cudagraph_capture_token_sizes or []),
++        "token_sizes": list(graph.cudagraph_capture_sizes or []),
++        "spec": spec.method, "k": spec.num_speculative_tokens,
++        "max_len": model.max_model_len, "seqs": config.scheduler_config.max_num_seqs,
++        "tokens": config.scheduler_config.max_num_batched_tokens,
++    }
++
++
++def _gather(group, value):
++    # Use the complete CPU world, including external DP engines. Never catch
++    # a collective failure and proceed independently into compiler collectives.
++    dist.monitored_barrier(group=group, timeout=datetime.timedelta(seconds=180))
++    values = [None] * dist.get_world_size(group)
++    dist.all_gather_object(values, value, group=group)
++    return values
++
++
++@contextmanager
++def _observe(sk):
++    # The native installer and reselect wrapper swallow some errors. Observe
++    # successful calls during synchronous capture only. Never change their results.
++    evidence = Counter()
++    install = sk._install_run_packages
++    select = torch_npu.npu._aclnn_reselect_static_kernel_with_path
++    dump = sk._fx_func_run
++
++    def installed(result_root, *args, **kwargs):
++        result = install(result_root, *args, **kwargs)
++        try:
++            packages = list(Path(result_root).glob("*.run"))
++            if packages and all(sk.get_op_hash(p) in sk._installed_run_pkgs for p in packages):
++                evidence["installed"] += 1
++        except Exception:
++            logger.warning("[v41-sk] cannot verify installed package")
++        return result
++
++    def selected(*args, **kwargs):
++        result = select(*args, **kwargs)
++        evidence["selected"] += 1
++        return result
++
++    def dumped(*args, **kwargs):
++        result = dump(*args, **kwargs)
++        evidence["dumped"] += 1
++        return result
++
++    try:
++        sk._install_run_packages = installed
++        sk._fx_func_run = dumped
++        torch_npu.npu._aclnn_reselect_static_kernel_with_path = selected
++        yield evidence
++    finally:
++        sk._install_run_packages = install
++        sk._fx_func_run = dump
++        torch_npu.npu._aclnn_reselect_static_kernel_with_path = select
++
++
++def _load(group, rank, path):
++    global loaded
++    # Leave a durable marker even if the native loader kills a worker.
++    guard = path.with_suffix(".loading")
++    allowed = True
++    if rank == 0:
++        try:
++            guard.touch(exist_ok=False)
++        except OSError:
++            allowed = False
++    if not all(_gather(group, allowed)):
++        logger.warning("[v41-sk] bypass reason=quarantined")
++        return False
++    started = time.monotonic()
++    try:
++        torch_npu.npu._aclnn_reselect_static_kernel_with_path(str(path))
++        success = True
++    except Exception:
++        success = False
++    if not all(_gather(group, success)):
++        raise RuntimeError("[v41-sk] reload-failed: discard all workers")
++    loaded = True
++    logger.info("[v41-sk] hit rank=%d key=%s seconds=%.3f", rank, path.name, time.monotonic() - started)
++    return True
++
++
++def _capture(runner, rank, count):
++    global compiler_calls
++    compiler_calls = 0
++    warmups.clear()
++    result = runner.capture_model()
++    model = warmups["ModelAclGraphManager"]
++    draft = warmups["DFlashAclGraphManager"]
++    logger.info("[v41-sk] captured rank=%d model=%d draft=%d compiler_calls=%d", rank, model, draft, compiler_calls)
++    complete = model == draft == count and sum(warmups.values()) == 2 * count
++    return result, complete and compiler_calls == (0 if loaded else 2 * count)
++
++
++def capture_with_snapshot(config, runner, blocks):
++    from npugraph_ex._acl_concrete_graph import static_kernel as sk
++
++    world = get_world_group()
++    group, rank = world.cpu_group, world.rank
++    if dist.get_world_size(group) != 16 or config.parallel_config.data_parallel_size != 4:
++        return runner.capture_model()
++
++    # Do not short circuit on local flags, metadata errors or unreadable files.
++    try:
++        if (os.getenv("VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD") != "1"
++                or envs.VLLM_DISABLE_COMPILE_CACHE or not isinstance(blocks, int) or blocks <= 0):
++            raise ValueError("disabled-or-no-blocks")
++        local = (_json(_metadata(config, sk)), blocks, "")
++    except Exception as exc:
++        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
++        local = (None, None, reason[:100])
++    rows = _gather(group, local)
++    if not rows[0][0] or any(r[0] != rows[0][0] for r in rows):
++        if rank == 0:
++            reason = next((r[2] for r in rows if r[2]), "metadata-mismatch")
++            logger.warning("[v41-sk] bypass reason=%s", reason)
++        return runner.capture_model()
++    meta = json.loads(rows[0][0])
++    meta["blocks"] = [r[1] for r in rows]
++    key = hashlib.sha256(_json(meta).encode()).hexdigest()[:24]
++    path = Path(meta["root"]) / ("sk_" + key)
++    count = len(meta["decode"])
++    status = _validate(path, meta)
++    votes = _gather(group, status)
++    if rank == 0:
++        logger.info("[v41-sk] lookup key=%s blocks=%s", path.name, meta["blocks"])
++    if len(set(votes)) == 1 and status not in ("absent", "invalid"):
++        try:
++            activated = _load(group, rank, path)
++        except Exception as exc:
++            raise RuntimeError("[v41-sk] reload-failed: discard all workers") from exc
++        if not activated:
++            return runner.capture_model()
++        try:
++            result, complete = _capture(runner, rank, count)
++            if not all(_gather(group, complete)):
++                raise RuntimeError("unexpected graph coverage")
++        except Exception as exc:
++            raise RuntimeError("[v41-sk] reload-failed: restart without snapshot") from exc
++        if rank == 0:
++            try:
++                path.with_suffix(".loading").unlink()
++            except OSError:
++                logger.warning("[v41-sk] retained quarantine marker")
++        return result
++
++    if rank == 0:
++        logger.info("[v41-sk] miss reason=%s", status if len(set(votes)) == 1 else "rank-disagreement")
++    with _observe(sk) as evidence:
++        result, complete = _capture(runner, rank, count)
++    owner = sk._owns_install_path == os.getpid() and sk._current_install_path is not None
++    complete = (complete and evidence["selected"] == evidence["dumped"] == count * 2
++                and (not owner or evidence["installed"] == count * 2))
++    outcomes = _gather(group, (complete, owner))
++    if not all(ok for ok, _ in outcomes) or sum(owns for _, owns in outcomes) != 1:
++        if rank == 0:
++            logger.warning("[v41-sk] skipped reason=incomplete-install")
++    elif owner:
++        try:
++            _publish(Path(sk._current_install_path), path, meta)
++        except Exception as exc:
++            logger.warning("[v41-sk] skipped reason=publish-%s", type(exc).__name__)
++    return result
+diff --git a/vllm_ascend/patch/worker/patch_v2_static_kernel.py b/vllm_ascend/patch/worker/patch_v2_static_kernel.py
+--- a/vllm_ascend/patch/worker/patch_v2_static_kernel.py
++++ b/vllm_ascend/patch/worker/patch_v2_static_kernel.py
+@@ -46,7 +46,10 @@
+             def forward(mode: CUDAGraphMode) -> None:
+                 if mode == CUDAGraphMode.NONE:
+                     logger.debug("Static kernel warmup started: manager=%s, descriptor=%s", manager_name, desc)
++                    from vllm_ascend.compilation import v41_snapshot
++
+                     prepare_static_kernels(forward_fn, config)
++                    v41_snapshot.warmups[manager_name] += 1
+                     logger.info_once("[v41-perf] static kernel warmup completed for %s", manager_name)
+                     logger.debug(
+                         "Static kernel warmup finished: manager=%s, descriptor=%s",
+diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
+--- a/vllm_ascend/worker/worker.py
++++ b/vllm_ascend/worker/worker.py
+@@ -1098,7 +1098,14 @@
+
+         npugraph_memory_bytes = 0
+         if not self.model_config.enforce_eager:
+-            npugraph_memory_bytes = self.model_runner.capture_model()
++            if self._static_kernel_runtime_initialized:
++                from vllm_ascend.compilation.v41_snapshot import capture_with_snapshot
++
++                npugraph_memory_bytes = capture_with_snapshot(
++                    self.vllm_config, self.model_runner, getattr(self, "_v41_kv_blocks", None)
++                )
++            else:
++                npugraph_memory_bytes = self.model_runner.capture_model()
+
+         # Suggest an optimal --kv-cache-memory value for future runs.
+         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
+@@ -1310,6 +1317,8 @@
+             kv_cache_allocation_context=self._maybe_get_memory_pool_context(tag="kv_cache"),
+         )
+
++        self._v41_kv_blocks = kv_cache_config.num_blocks
++
+         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
+
+         maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)

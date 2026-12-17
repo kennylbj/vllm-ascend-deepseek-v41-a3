@@ -47,7 +47,14 @@ unset _dsv41_cfg _dsv41_env_backup
 
 # ---- paths -----------------------------------------------------------------
 : "${DSV41_ROOTFS:=/cache/dsv41-v034rc1-rootfs}"
-: "${DSV41_MODEL:=$DSV41_PROJECT_ROOT/models/DeepSeek-V4.1-Flash-1017-w8a8}"
+if [ -z "${DSV41_MODEL:-}" ]; then
+  DSV41_MODEL="$DSV41_PROJECT_ROOT/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend"
+  if [ ! -f "$DSV41_MODEL/config.json" ] && [ -f "$DSV41_PROJECT_ROOT/models/DeepSeek-V4.1-Flash-1017-w8a8/config.json" ]; then
+    DSV41_MODEL="$DSV41_PROJECT_ROOT/models/DeepSeek-V4.1-Flash-1017-w8a8"
+  fi
+fi
+: "${DSV41_ORIGINAL_PATCHES:=0}"
+export DSV41_ORIGINAL_PATCHES
 : "${DSV41_RESULTS:=$DSV41_PROJECT_ROOT/logs}"
 : "${DSV41_LOG_DIR:=$DSV41_PROJECT_ROOT/logs}"
 : "${DSV41_PID_DIR:=/tmp}"
@@ -60,7 +67,7 @@ unset _dsv41_cfg _dsv41_env_backup
 : "${DSV41_TP:=4}"
 
 # API key. Accept the legacy name as a fallback but prefer DSV41_API_KEY.
-: "${DSV41_API_KEY-${DSV41_W8A8_API_KEY:-}}"
+: "${DSV41_API_KEY=${DSV41_W8A8_API_KEY:-}}"
 
 # ---- pid files -------------------------------------------------------------
 : "${DSV41_SERVE_PID_FILE:=$DSV41_PID_DIR/dsv41_serve.pid}"

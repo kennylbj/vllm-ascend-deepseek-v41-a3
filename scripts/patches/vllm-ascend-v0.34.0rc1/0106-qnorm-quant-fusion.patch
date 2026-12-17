@@ -1,0 +1,69 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -50,6 +50,7 @@
+     get_kv_cache_compression_ratio,
+ )
+ from vllm_ascend.device.device_op import DeviceOperator
++from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+ from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+ from vllm_ascend.ops.rope_dsv4 import (
+     get_cos_and_sin_dsa,
+@@ -370,6 +371,15 @@
+
+     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
+         self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
++        self._qnorm_fuse = envs.v41_a3_enabled("QNORM_QUANT_FUSION")
++        self._qnorm_reported = False
++        if self._qnorm_fuse and not (
++            self.multistream_dsv4_dsa_overlap
++            and get_current_hardware_profile().supports(HardwareCapability.RMS_NORM_DYNAMIC_QUANT)
++            and hasattr(torch.ops._C_ascend, "npu_rms_norm_dynamic_quant")
++        ):
++            self._qnorm_fuse = False
++            _perf_logger.info_once("[v41-perf] QNorm fallback: DSA overlap or fused operator unavailable")
+         self.prefix = prefix
+         self.layer_name = f"{prefix}.attn"
+         self.role = role
+@@ -595,8 +605,39 @@
+             aux_stream.wait_event(part2_start)
+             kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
+             kv_matmul_done = aux_stream.record_event()
+-        qr = attn.q_norm(q_a)
+-        q_b_quant, q_b_scale = wq_b.quantize(qr)
++        fuse = self._qnorm_fuse
++        if fuse:
++            scheme = getattr(wq_b._quant_method, "quant_method", wq_b._quant_method)
++            norm = attn.q_norm
++            needs_float_q = self.role.is_index_source and attn.indexer.fused_prologue_qw is None
++            # CVLinearWrapper also recognizes subclasses with non-INT8 activations.
++            # AscendRMSNorm can load an extra bias which this fused op cannot add.
++            fuse = (
++                not needs_float_q
++                and wq_b._is_w8a8_dynamic
++                and not wq_b._has_communication
++                and getattr(scheme, "act_quant_type", None) == torch.int8
++                and q_a.ndim == 2 and q_a.numel() > 0
++                and q_a.dtype == norm.weight.dtype == torch.bfloat16
++                and norm.weight.shape == q_a.shape[-1:]
++                and (getattr(norm, "bias", None) is None or not getattr(norm, "bias_loaded", True))
++            )
++            if not self._qnorm_reported:
++                if fuse:
++                    _perf_logger.info_once("[v41-perf] QNorm dynamic quant active")
++                elif needs_float_q:
++                    _perf_logger.info_once("[v41-perf] QNorm fallback: indexer requires floating Q")
++                else:
++                    _perf_logger.info_once("[v41-perf] QNorm fallback: incompatible projection, norm or input")
++                self._qnorm_reported = True
++        if fuse:
++            q_b_quant, q_b_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
++                q_a, norm.weight, epsilon=norm.variance_epsilon
++            )
++            qr = None  # Fused indexers receive the quantized tuple below.
++        else:
++            qr = attn.q_norm(q_a)
++            q_b_quant, q_b_scale = wq_b.quantize(qr)
+
+         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
+         # A5 prefill/mixed cache publication follows the stream join below.

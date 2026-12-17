@@ -1,5 +1,7 @@
 # 性能与调优
 
+本文为 1017 W8A8 的历史记录。1214 W4A8 的默认配置和测试方法见[新版验收指南](performance-1214.md)。
+
 所有数据来自单机 8×Ascend 910C（A3，16 die），配置：
 DP2/TP8、Model Runner V2、DSpark K=5、FULL_DECODE_ONLY、1M 上下文上限、
 `--max-num-batched-tokens 16384`、6 个优化 gate、

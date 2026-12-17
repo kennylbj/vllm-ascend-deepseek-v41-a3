@@ -1,5 +1,5 @@
 [Unit]
-Description=DeepSeek-V4.1-Flash-1017 w8a8 watchdog (vLLM Ascend A3)
+Description=DeepSeek-V4.1-Flash (1214 W4A8 / 1017 W8A8) watchdog (vLLM Ascend A3)
 Documentation=file:///opt/vllm-ascend-deepseek-v41-a3/README.md
 After=network-online.target
 Wants=network-online.target

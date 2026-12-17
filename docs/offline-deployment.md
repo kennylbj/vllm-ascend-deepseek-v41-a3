@@ -1,5 +1,7 @@
 # 离线部署指南：Kylin V10 + docker 运行时
 
+> 新建部署首选 1214 W4A8，请先[校验并重组权重](../README.md#准备权重)。已有 1017 路径可以保留。新补丁及 `static-kernel` 挂载需要[按升级指南重建容器](performance-1214.md)，仅执行 `up` 无法更新旧容器挂载。
+
 本文面向**没有外网、宿主较老**的 A3 服务器（目标机：Kylin V10 aarch64，glibc 2.28，
 Python 3.7.9，Docker 29.3.1，镜像 `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` 已 `docker load`），
 给出从零到可服务、再到日常运维的完整步骤。每一步都有**判定点（Gate）**，失败时先看
@@ -70,7 +72,7 @@ container.sh up/exec/shell/down                    └─ prefix_router.py
 | 内存 | 1020 GiB |
 | Docker | 29.3.1，overlay2，cgroup v1，Docker Root `/var/lib/docker`（`/` 剩余约 94 GB） |
 | 镜像 | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`，约 23 GB；容器内 vllm-ascend 提交 `f76408ca5`（与补丁基线一致） |
-| 权重 | `/data/DeepSeek-V4.1-Flash-1017-w8a8`（本地 XFS，`/data` 剩余约 912 GB），142 个 shard |
+| 历史部署权重 | `/data/DeepSeek-V4.1-Flash-1017-w8a8`（本地 XFS，`/data` 剩余约 912 GB），142 个 shard |
 | 宿主工具 | git / patch / curl / ss 均存在 |
 | 镜像内工具 | python3(=3.12.13) / bash / ps / netstat / curl / patch / git / awk / find / sort 存在；**没有 `ss`**（脚本会退回 `netstat`） |
 
@@ -104,7 +106,8 @@ vi config/dsv41.local.env
 |---|---|---|
 | `DSV41_RUNTIME` | `docker` | 切换到容器运行时 |
 | `DSV41_IMAGE` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` | 必须与 `docker images` 中一致 |
-| `DSV41_MODEL` | `/data/DeepSeek-V4.1-Flash-1017-w8a8` | 以相同路径挂入容器（只读） |
+| `DSV41_PERF_PROFILE` | `optimized` | 新旧部署都默认开启，切换 `baseline` 后重启服务 |
+| `DSV41_MODEL` | `/data/DeepSeek-V4.1-Flash-1214-w4a8-Ascend` | 以相同路径挂入容器（只读） |
 | `DSV41_API_KEY` | 需要你填 | 非空即启用 Bearer 鉴权 |
 | `DSV41_STATE_DIR` | `/data/dsv41` | 容器 `/root/.cache`（编译缓存）与 `/root/ascend`（CANN 日志）落在这里 |
 | `DSV41_RESULTS` / `DSV41_LOG_DIR` | `/data/dsv41/logs` | 服务 / router / watchdog 日志 |
@@ -208,7 +211,7 @@ ss -ltn | grep -E ':(802[0-5]|555[7-9]|5560)\b' || echo "ports free"
 bash scripts/serve.sh run
 ```
 
-时间线（与默认文档一致；上下文长度改变后首次需重新编译，可能略久）：
+下表是 1017 W8A8 的历史时间线。1214 W4A8 首次启动还需留出静态编译时间。
 
 | 阶段 | 典型耗时 | 日志标志 |
 |---|---|---|

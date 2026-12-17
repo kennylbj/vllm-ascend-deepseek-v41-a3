@@ -33,7 +33,8 @@ class PatchInstallTest(unittest.TestCase):
         self.lookup.write_text("lookup = 0\n")
         self.slot = self.ascend / "slot.py"
         self.slot.write_text("slot = 0\n")
-        self.vllm.mkdir()
+        (self.vllm / "vllm").mkdir(parents=True)
+        (self.vllm / "vllm/__init__.py").touch()
         self.encoder = self.vllm / "encode.py"
         self.encoder.write_text("text = 'original'\n")
         self.make_patch(self.ascend_patches, "0001-lookup.patch", "vllm_ascend/lookup.py",
@@ -76,6 +77,15 @@ class PatchInstallTest(unittest.TestCase):
     def assert_failed(self, result, diagnostic):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(diagnostic, result.stderr)
+
+    def test_deployment_ignores_single_component_overrides(self):
+        overrides = {"SRC": str(self.vllm), "PATCH_DIR": str(self.vllm_patches),
+                     "DSV41_PATCH_SRC": str(self.vllm), "DSV41_PATCH_DIR": str(self.vllm_patches)}
+        self.assert_ok(self.patches("apply", **overrides))
+        self.assert_ok(self.patches("verify", **overrides))
+        self.assert_failed(self.patches("--deployment", "verify", **overrides), "缺少补丁校验记录")
+        self.assert_ok(self.patches("--deployment", "apply", **overrides))
+        self.assert_ok(self.patches("--deployment", "verify", **overrides))
 
     def test_clean_install_and_repeat(self):
         self.assert_ok(self.patches("check"))
