@@ -29,6 +29,7 @@ class KVOffloadTest(unittest.TestCase):
         self.env = clean_env(
             DSV41_RUNTIME="docker", DSV41_CONTAINER="dsv41-test",
             DSV41_DOCKER_BIN=str(self.bin / "docker"), DSV41_MODEL=str(model),
+            DSV41_STATE_DIR=str(self.base / "state"),
             DSV41_RESULTS=str(self.base / "logs"), DSV41_PID_DIR=str(self.base / "run"),
             DSV41_SKIP_PATCHES="1", DSV41_API_KEY="", MOCK_DIR=str(self.base),
             PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",

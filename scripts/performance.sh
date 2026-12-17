@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# Shared by serve, doctor and watchdog. STOP/STATUS never depend on tuning.
+dsv41_configure_performance() {
+  local key name value
+  : "${DSV41_PERF_PROFILE:=optimized}"
+  : "${DSV41_RENDERER_NUM_WORKERS:=4}"
+  : "${DSV41_STATIC_STARTUP_TIMEOUT:=7200}"
+  case "$DSV41_PERF_PROFILE" in
+    optimized) ;;
+    baseline) DSV41_RENDERER_NUM_WORKERS=1 ;;
+    *) echo "DSV41_PERF_PROFILE 仅支持 optimized 或 baseline" >&2; return 1 ;;
+  esac
+  if ! [[ "$DSV41_RENDERER_NUM_WORKERS" =~ ^[1-9][0-9]*$ && "$DSV41_STATIC_STARTUP_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "DSV41_RENDERER_NUM_WORKERS 和 DSV41_STATIC_STARTUP_TIMEOUT 必须是正整数" >&2
+    return 1
+  fi
+  case "$DSV41_ORIGINAL_PATCHES" in
+    0|1) ;;
+    *) echo "DSV41_ORIGINAL_PATCHES 仅支持 0 或 1" >&2; return 1 ;;
+  esac
+  if [ "$DSV41_ORIGINAL_PATCHES" = 1 ] && [ "$DSV41_PERF_PROFILE" != baseline ]; then
+    echo "原始补丁序列只能与 baseline 一起使用" >&2
+    return 1
+  fi
+  DSV41_PERF_SUMMARY="profile=$DSV41_PERF_PROFILE renderer=$DSV41_RENDERER_NUM_WORKERS original_patches=$DSV41_ORIGINAL_PATCHES"
+  for key in STATIC_KERNEL DSA_METADATA_OPT TRITON_SLOT_MAPPING SLOT_MAPPING_SCALAR \
+             ROPE_INDEX_SELECT QNORM_QUANT_FUSION ENGRAM_WKV_TP; do
+    name="DSV41_$key"
+    value=${!name-1}
+    if [ "$DSV41_PERF_PROFILE" = baseline ]; then value=0; fi
+    case "$value" in
+      0|1) ;;
+      *) echo "$name 仅支持 0 或 1" >&2; return 1 ;;
+    esac
+    if [ "$key" = SLOT_MAPPING_SCALAR ] && [ "$DSV41_TRITON_SLOT_MAPPING" = 0 ]; then
+      value=0
+    fi
+    export "$name=$value"
+    if [ "$key" != STATIC_KERNEL ]; then export "VLLM_ASCEND_V41_$key=$value"; fi
+    DSV41_PERF_SUMMARY+=" $key=$value"
+  done
+}
+
+# npugraph_ex stores static_kernel_compile_outputs relative to the process cwd.
+# Use a per-configuration directory, independent of the shared /root/.cache.
+dsv41_static_workdir() {
+  local key
+  key=$("$PY" - "$SELF_DIR/patches" "$DSV41_MODEL" "$DSV41_INSTANCE_ID" \
+    "$DSV41_IMAGE" "${DSV41_IMAGE_ID:-$DSV41_ROOTFS}" "$CANN" "$DSV41_PERF_SUMMARY" \
+    "$DSV41_TP" "$DSV41_DP" "$DSV41_ENABLE_EXPERT_PARALLEL" "$DSV41_BLOCK_SIZE" \
+    "$DSV41_MAX_NUM_SEQS" "$DSV41_MAX_MODEL_LEN" "$DSV41_MAX_NUM_BATCHED_TOKENS" \
+    "$COMP_JSON" "$SPEC_JSON" "$ADDITIONAL_JSON" "$DSV41_KV_OFFLOAD" "$DSV41_EXTRA_SERVE_ARGS" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+h = hashlib.sha256()
+for arg in sys.argv[2:]:
+    h.update(arg.encode() + b"\0")
+for path in sorted(Path(sys.argv[1]).glob("*/*.patch")) + [Path(sys.argv[2]) / "config.json"]:
+    h.update(path.read_bytes())
+print(h.hexdigest()[:24])
+PY
+  ) || return 1
+  [[ "$key" =~ ^[0-9a-f]{24}$ ]] || return 1
+  DSV41_STATIC_DIR="$DSV41_STATE_DIR/static-kernel/$key"
+  mkdir -p "$DSV41_STATIC_DIR" && [ -w "$DSV41_STATIC_DIR" ]
+}

@@ -1,0 +1,44 @@
+diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
+--- a/vllm_ascend/envs.py
++++ b/vllm_ascend/envs.py
+@@ -49,6 +49,12 @@
+ 
+ 
+ env_variables: dict[str, Callable[[], Any]] = {
++    "VLLM_ASCEND_V41_DSA_METADATA_OPT": lambda: _bool_env("VLLM_ASCEND_V41_DSA_METADATA_OPT", False),
++    "VLLM_ASCEND_V41_TRITON_SLOT_MAPPING": lambda: _bool_env("VLLM_ASCEND_V41_TRITON_SLOT_MAPPING", False),
++    "VLLM_ASCEND_V41_SLOT_MAPPING_SCALAR": lambda: _bool_env("VLLM_ASCEND_V41_SLOT_MAPPING_SCALAR", False),
++    "VLLM_ASCEND_V41_ROPE_INDEX_SELECT": lambda: _bool_env("VLLM_ASCEND_V41_ROPE_INDEX_SELECT", False),
++    "VLLM_ASCEND_V41_QNORM_QUANT_FUSION": lambda: _bool_env("VLLM_ASCEND_V41_QNORM_QUANT_FUSION", False),
++    "VLLM_ASCEND_V41_ENGRAM_WKV_TP": lambda: _bool_env("VLLM_ASCEND_V41_ENGRAM_WKV_TP", False),
+     # max compile thread number for package building. Usually, it is set to
+     # the number of CPU cores. If not set, the default value is None, which
+     # means all number of CPU cores will be used.
+@@ -95,6 +101,16 @@
+ # end-env-vars-definition
+ 
+ 
++def v41_a3_enabled(name: str) -> bool:
++    """Resolve deployment switches at initialization, never on a replay."""
++    if not env_variables["VLLM_ASCEND_V41_" + name]():
++        return False
++    from vllm_ascend.device.device_config import get_ascend_device_type
++    from vllm_ascend.device.hardware import AscendDeviceType
++
++    return get_ascend_device_type() == AscendDeviceType.A3
++
++
+ def __getattr__(name: str):
+     # lazy evaluation of environment variables
+     if name in env_variables:
+diff --git a/vllm_ascend/patch/worker/patch_v2_static_kernel.py b/vllm_ascend/patch/worker/patch_v2_static_kernel.py
+--- a/vllm_ascend/patch/worker/patch_v2_static_kernel.py
++++ b/vllm_ascend/patch/worker/patch_v2_static_kernel.py
+@@ -47,6 +47,7 @@
+                 if mode == CUDAGraphMode.NONE:
+                     logger.debug("Static kernel warmup started: manager=%s, descriptor=%s", manager_name, desc)
+                     prepare_static_kernels(forward_fn, config)
++                    logger.info_once("[v41-perf] static kernel warmup completed for %s", manager_name)
+                     logger.debug(
+                         "Static kernel warmup finished: manager=%s, descriptor=%s",
+                         manager_name,

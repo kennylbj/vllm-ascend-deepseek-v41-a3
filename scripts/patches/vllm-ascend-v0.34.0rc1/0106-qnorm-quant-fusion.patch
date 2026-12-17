@@ -1,0 +1,48 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -370,6 +370,10 @@
+ 
+     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
+         self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
++        self._qnorm_fuse = envs.v41_a3_enabled("QNORM_QUANT_FUSION")
++        self._qnorm_reported = False
++        if self._qnorm_fuse and not self.multistream_dsv4_dsa_overlap:
++            _perf_logger.info_once("[v41-perf] QNorm fallback: DSA overlap disabled")
+         self.prefix = prefix
+         self.layer_name = f"{prefix}.attn"
+         self.role = role
+@@ -595,8 +599,31 @@
+             aux_stream.wait_event(part2_start)
+             kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
+             kv_matmul_done = aux_stream.record_event()
+-        qr = attn.q_norm(q_a)
+-        q_b_quant, q_b_scale = wq_b.quantize(qr)
++        fuse = self._qnorm_fuse
++        if fuse:
++            if self.role.is_index_source and attn.indexer.fused_prologue_qw is None:
++                if not self._qnorm_reported:
++                    _perf_logger.info_once("[v41-perf] QNorm fallback: indexer requires floating Q")
++                    self._qnorm_reported = True
++                fuse = False
++            elif (not wq_b._is_w8a8_dynamic or wq_b._has_communication
++                  or q_a.dtype != torch.bfloat16 or attn.q_norm.weight.dtype != q_a.dtype
++                  or not hasattr(torch.ops._C_ascend, "npu_rms_norm_dynamic_quant")):
++                if not self._qnorm_reported:
++                    _perf_logger.info_once("[v41-perf] QNorm fallback: incompatible projection, dtype or operator")
++                    self._qnorm_reported = True
++                fuse = False
++        if fuse:
++            q_b_quant, q_b_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
++                q_a, attn.q_norm.weight, epsilon=v1_impl.eps
++            )
++            qr = None  # Fused indexers receive the quantized tuple below.
++            if not self._qnorm_reported:
++                _perf_logger.info_once("[v41-perf] QNorm dynamic quant active")
++                self._qnorm_reported = True
++        else:
++            qr = attn.q_norm(q_a)
++            q_b_quant, q_b_scale = wq_b.quantize(qr)
+ 
+         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
+         # A5 prefill/mixed cache publication follows the stream join below.

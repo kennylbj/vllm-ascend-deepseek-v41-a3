@@ -39,6 +39,21 @@ section() { [ "$QUIET" = 1 ] || { echo; echo "== $* =="; }; }
 
 dsv41_unset_proxy
 
+section "性能配置"
+# shellcheck source=performance.sh
+. "$SELF_DIR/performance.sh"
+if dsv41_configure_performance; then
+  ok "请求配置 $DSV41_PERF_SUMMARY"
+  if [ "$DSV41_STATIC_KERNEL" = 1 ]; then
+    if [ "${VLLM_DISABLE_COMPILE_CACHE:-0}" = 1 ]; then
+      warn "VLLM_DISABLE_COMPILE_CACHE=1，静态编译缓存无法复用"
+    fi
+    ok "静态编译目录 $DSV41_STATE_DIR/static-kernel，冷启动等待下限 ${DSV41_STATIC_STARTUP_TIMEOUT}s"
+  fi
+else
+  bad "性能配置无效"
+fi
+
 section "系统"
 case "$(uname -m)" in
   aarch64|arm64) ok "架构 $(uname -m)" ;;
@@ -115,6 +130,16 @@ if [ "$DSV41_RUNTIME" = "docker" ]; then
     if [ "$cstate" = "running" ]; then
       CONTAINER_RUNNING=1
       ok "容器 $DSV41_CONTAINER 运行中"
+      if [ "$(docker inspect -f '{{.Image}}' "$DSV41_CONTAINER")" != "$(docker image inspect -f '{{.Id}}' "$DSV41_IMAGE")" ]; then
+        bad "容器镜像 ID 与 $DSV41_IMAGE 不匹配"
+      fi
+      if [ "${DSV41_STATIC_KERNEL:-0}" = 1 ]; then
+        mounted=0
+        while IFS= read -r dest; do
+          case "$DSV41_STATE_DIR/static-kernel/" in "$dest"/*) mounted=1 ;; esac
+        done < <(docker inspect -f '{{range .Mounts}}{{if .RW}}{{println .Destination}}{{end}}{{end}}' "$DSV41_CONTAINER")
+        [ "$mounted" = 1 ] && ok "已挂载静态编译目录" || bad "缺少可写静态编译挂载，请重建容器"
+      fi
       dx() { docker exec "$DSV41_CONTAINER" "$@"; }
       ok "glibc: 宿主 [$(ldd --version 2>&1 | head -1)] / 容器 [$(dx bash -c 'ldd --version 2>&1 | head -1')]"
       ct_py=$(dx bash -c 'ls -d /usr/local/python3.12* 2>/dev/null | sort -V | tail -1')
@@ -167,6 +192,8 @@ if [ "$PROBE" = 1 ]; then
     if [ "$probe_rc" -ne 0 ]; then
       bad "探针失败（rc=$probe_rc）："
       printf '%s\n' "$probe_out" | tail -n 15 | sed 's/^/      /'
+    elif ! printf '%s\n' "$probe_out" | grep -q '^Ascend profile A3$'; then
+      bad "探针未确认 A3 硬件配置，请检查镜像版本"
     elif [ "${npu_seen:-0}" -ge "$want_npus" ]; then
       ok "探针通过：$(printf '%s\n' "$probe_out" | tr '\n' ' ')"
     else
@@ -178,13 +205,23 @@ fi
 section "权重"
 if [ -f "$DSV41_MODEL/config.json" ]; then
   ok "config.json: $DSV41_MODEL"
+  if [[ "$DSV41_MODEL" == *1214* ]] || grep -Eq '"model_quant_type"[[:space:]]*:[[:space:]]*"W4A8_DYNAMIC"' "$DSV41_MODEL/config.json"; then
+    for file in quant_model_description.json engram_extra.safetensors optional/quarot.safetensors \
+                engram_int8/layers_{1,14}_engram_embed.weight.safetensors; do
+      if [ -s "$DSV41_MODEL/$file" ]; then
+        ok "$file"
+      else
+        bad "缺少或为空 $file，请核对完整下载和 Engram 重组"
+      fi
+    done
+  fi
   index="$DSV41_MODEL/quant_model_weights.safetensors.index.json"
   if [ -f "$index" ]; then
     shards=0
     missing=0
     while IFS= read -r shard; do
       shards=$((shards + 1))
-      [ -f "$DSV41_MODEL/$shard" ] || missing=$((missing + 1))
+      [ -s "$DSV41_MODEL/$shard" ] || missing=$((missing + 1))
     done < <(grep -oE '"[^"]+\.safetensors"' "$index" | tr -d '"' | sort -u)
     if [ "$shards" -eq 0 ]; then
       bad "权重索引未列出任何分片: $index"
@@ -206,10 +243,32 @@ if { [ "$DSV41_RUNTIME" = "docker" ] && [ "$CONTAINER_RUNNING" = 1 ]; } \
   if bash "$SELF_DIR/apply_patches.sh" verify >/dev/null 2>&1; then
     ok "补丁校验通过"
   else
-    warn "补丁状态异常，运行 bash scripts/apply_patches.sh status"
+    bad "补丁状态异常，运行 bash scripts/apply_patches.sh status"
   fi
 else
   warn "跳过补丁检查（rootfs / 容器不可用）"
+fi
+
+section "最近一次启动的运行证据"
+latest=""
+for file in "$DSV41_RESULTS"/serve_*.log; do
+  if [ -f "$file" ] && { [ -z "$latest" ] || [ "$file" -nt "$latest" ]; }; then latest=$file; fi
+done
+if [ -n "$latest" ]; then
+  ok "日志 $latest"
+  if [ "$QUIET" != 1 ]; then
+    LC_ALL=C awk '
+      /\[v41-perf\]/ {sub(/^.*\[v41-perf\] /,""); if (!seen[$0]++) print "  " $0}
+      /Static kernel cache hit/ {hit++}
+      /Static kernel cache updated/ {update++}
+      /Disabling static kernel compilation/ {disabled++}
+      /Capturing.*100%|Graph capturing finished|ACL graph replay is active/ {graph++}
+      END {print "  图捕获完成或回放 " (graph ? "已观察到" : "暂无证据") \
+                 "，静态缓存命中日志 " (hit+0) "，更新日志 " (update+0) "，硬件禁用日志 " (disabled+0)}
+    ' "$latest"
+  fi
+else
+  ok "尚无启动日志，运行状态未知"
 fi
 
 section "服务"

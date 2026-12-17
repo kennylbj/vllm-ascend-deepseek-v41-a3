@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# serve.sh — start / stop / inspect the DeepSeek-V4.1-Flash-1017-w8a8 server
+# serve.sh — start / stop / inspect the DeepSeek-V4.1-Flash server (1214 W4A8 / 1017 W8A8)
 #
 # Production configuration baked in:
 #   * vLLM Ascend v0.34.0rc1 (DSV41_RUNTIME=docker container; the native rootfs
@@ -153,7 +153,19 @@ fi
 # ---- container runtime hand-off ----------------------------------------------
 # Everything below needs the image's Python / CANN, so with DSV41_RUNTIME=docker
 # it runs inside the container (no-op on the native runtime or when already inside).
+if [ "$DSV41_RUNTIME" = docker ] && ! dsv41_in_container && [ "${ROUTER_RESTART:-0}" != 1 ]; then
+  docker_bin=${DSV41_DOCKER_BIN:-docker}
+  DSV41_IMAGE_ID=$("$docker_bin" inspect -f '{{.Image}}' "$DSV41_CONTAINER")
+  if [ -z "$DSV41_IMAGE_ID" ] || [ "$DSV41_IMAGE_ID" != "$("$docker_bin" image inspect -f '{{.Id}}' "$DSV41_IMAGE")" ]; then
+    echo "[serve] 容器与配置的镜像不一致，请核对后重建容器" >&2
+    exit 1
+  fi
+  export DSV41_IMAGE_ID
+fi
 dsv41_reexec_in_container "$SELF_DIR/serve.sh" "$@"
+
+# Keep relative native model paths valid when the engine enters its compile directory.
+if [[ "$DSV41_MODEL" != /* ]]; then DSV41_MODEL="$PWD/$DSV41_MODEL"; fi
 
 # ---- preflight -------------------------------------------------------------
 dsv41_unset_proxy
@@ -178,7 +190,7 @@ if [ -z "$CANN" ] || [ ! -d "$CANN" ]; then
 fi
 if [ ! -f "$DSV41_MODEL/config.json" ]; then
   echo "[serve] ❌ 找不到模型: $DSV41_MODEL/config.json" >&2
-  echo "[serve]    设置 DSV41_MODEL 指向 DeepSeek-V4.1-Flash-1017-w8a8 权重目录" >&2
+  echo "[serve]    设置 DSV41_MODEL 指向 DeepSeek-V4.1-Flash 1214 W4A8 或 1017 W8A8 权重目录" >&2
   exit 1
 fi
 
@@ -261,6 +273,10 @@ export LD_LIBRARY_PATH="$CANN/lib64:$CANN/lib64/plugin/opskernel:$CANN/lib64/plu
 export PATH="$CANN/bin:$PYTHON_HOME_DIR/bin:${PATH:-}"
 export PYTHONPATH="$CANN/python/site-packages:$PYTHONPATH"
 
+# shellcheck source=performance.sh
+. "$SELF_DIR/performance.sh"
+dsv41_configure_performance
+
 # Environment probe:  DSV41_PROBE=1 bash scripts/serve.sh
 # Imports the stack with the exact serving environment (rootfs/container Python,
 # CANN, host driver libs), prints versions and the visible NPU count, and exits.
@@ -270,6 +286,8 @@ import torch, torch_npu
 print("torch", torch.__version__, "torch_npu", torch_npu.__version__)
 print("npu_count", torch.npu.device_count())
 import vllm, vllm_ascend
+from vllm_ascend.device.device_config import get_ascend_device_type
+print("Ascend profile", get_ascend_device_type().name)
 print("vllm", vllm.__version__, "vllm_ascend", getattr(vllm_ascend, "__version__", "?"))
 '
 fi
@@ -278,12 +296,15 @@ fi
 SPEC_JSON=$(printf '{"num_speculative_tokens":%s,"method":"dspark","enforce_eager":false}' "$DSV41_SPEC_TOKENS")
 COMP_JSON=$(printf '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[%s]}' "$DSV41_CUDAGRAPH_SIZES")
 LOADER_JSON=$(printf '{"enable_multithread_load":true,"num_threads":%s}' "$DSV41_LOADER_THREADS")
-ADDITIONAL_JSON='{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false},"multistream_overlap_shared_expert":true}'
+static=false
+[ "$DSV41_STATIC_KERNEL" = 1 ] && static=true
+ADDITIONAL_JSON='{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_super_kernel":false,"enable_static_kernel":'"$static"'},"multistream_overlap_shared_expert":true}'
 ENGRAM_JSON='{"cpu_offload":true,"dp_shared_memory":true}'
 
 ARGS=(
   serve "$DSV41_MODEL"
   --host "$DSV41_HOST"
+  --renderer-num-workers "$DSV41_RENDERER_NUM_WORKERS"
   --max-model-len "$DSV41_MAX_MODEL_LEN"
   --max-num-batched-tokens "$DSV41_MAX_NUM_BATCHED_TOKENS"
   --served-model-name "$DSV41_SERVED_NAME"
@@ -330,10 +351,21 @@ if [ -n "${DSV41_EXTRA_SERVE_ARGS// /}" ]; then
   # Deliberately simple word splitting: do not put spaces inside a value here.
   # shellcheck disable=SC2206
   EXTRA=( $DSV41_EXTRA_SERVE_ARGS )
+  for arg in "${EXTRA[@]}"; do
+    case "$arg" in
+      --renderer-num-workers|--renderer-num-workers=*|--additional-config|--additional-config=*|--compilation-config|--compilation-config=*)
+        echo "[serve] 额外参数 ${arg%%=*} 与性能配置冲突，请改用 DSV41_* 配置" >&2
+        exit 1 ;;
+    esac
+  done
   ARGS+=("${EXTRA[@]}")
 fi
 
 if [ "${ROUTER_RESTART:-0}" != "1" ]; then
+  bash "$SELF_DIR/apply_patches.sh" verify || {
+    echo "[serve] 补丁校验失败，请检查补丁记录，更新序列后需重建容器" >&2
+    exit 1
+  }
   dsv41_kv_validate
   if [ "$DSV41_KV_OFFLOAD" = "1" ]; then
     for arg in "${ARGS[@]}"; do
@@ -361,9 +393,6 @@ if spec is None or not spec.submodule_search_locations:
 print(Path(next(iter(spec.submodule_search_locations))) / "lib")
 ')
     export LD_LIBRARY_PATH="$kv_lib:$LD_LIBRARY_PATH"
-    # Without the lookup patch one failed Memcache query stops the engine.
-    bash "$SELF_DIR/apply_patches.sh" verify ||
-      dsv41_kv_error "补丁校验失败；请运行 container.sh up 应用补丁"
     "$PY" - <<'PY'
 from importlib.metadata import version
 
@@ -403,6 +432,19 @@ if [ "${ROUTER_RESTART:-0}" = "1" ]; then
   exit 0
 fi
 
+DSV41_STATIC_DIR=""
+if [ "$DSV41_STATIC_KERNEL" = 1 ]; then
+  dsv41_static_workdir || { echo "[serve] 无法准备静态编译目录" >&2; exit 1; }
+fi
+echo "[v41-perf] requested $DSV41_PERF_SUMMARY cache=${DSV41_STATIC_DIR:-off}" | tee "$LOG_FILE"
+
+# Change cwd in the engine process only. The router, PID and log paths keep
+# the caller's working directory. Exec preserves the worker PID for cleanup.
+exec_engine() {
+  if [ -n "$DSV41_STATIC_DIR" ]; then cd "$DSV41_STATIC_DIR" || exit 1; fi
+  exec "$@" "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}"
+}
+
 filter_serve_log() {
   LC_ALL=C awk '/"GET \/(health|metrics) HTTP\/[0-9.]+" 2[0-9][0-9]([[:space:]]|$)/ {next} {print; fflush()}'
 }
@@ -413,15 +455,15 @@ if [ "${1:-}" = "run" ]; then
   if [ "$DSV41_LB_MODE" = "external" ]; then
     start_router
     trap 'stop_router' EXIT INT TERM
-    "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}"
+    (exec_engine)
     rc=$?
     stop_router
     exit $rc
   fi
-  exec "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}"
+  exec_engine
 fi
 
-nohup "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}" > "$LOG_FILE" 2>&1 &
+exec_engine nohup >> "$LOG_FILE" 2>&1 &
 cpid=$!
 disown 2>/dev/null || true
 echo "$cpid" > "$DSV41_SERVE_PID_FILE"

@@ -286,6 +286,17 @@ cmd_restart() {
 }
 
 case "${1:-status}" in
+  start|restart|run)
+    # shellcheck source=performance.sh
+    . "$SELF_DIR/performance.sh"
+    dsv41_configure_performance || exit 1
+    if [ "$DSV41_STATIC_KERNEL" = 1 ] && [ "$DSV41_STATIC_STARTUP_TIMEOUT" -gt "$DSV41_STARTUP_TIMEOUT" ]; then
+      DSV41_STARTUP_TIMEOUT=$DSV41_STATIC_STARTUP_TIMEOUT
+    fi
+    ;;
+esac
+
+case "${1:-status}" in
   start)   cmd_start ;;
   stop)    cmd_stop ;;
   status)  cmd_status ;;

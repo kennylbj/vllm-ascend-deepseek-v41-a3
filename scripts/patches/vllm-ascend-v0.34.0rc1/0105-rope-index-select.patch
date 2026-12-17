@@ -1,0 +1,43 @@
+diff --git a/vllm_ascend/ops/rope_dsv4.py b/vllm_ascend/ops/rope_dsv4.py
+--- a/vllm_ascend/ops/rope_dsv4.py
++++ b/vllm_ascend/ops/rope_dsv4.py
+@@ -8,6 +8,10 @@
+ import torch_npu
+ from vllm.config import VllmConfig
+ from vllm.platforms import current_platform
++from vllm.logger import init_logger
++from vllm_ascend import envs
++
++_perf_logger = init_logger(__name__)
+ 
+ 
+ class RopeGlobalState:
+@@ -16,6 +20,8 @@
+         self.runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
+         self.spec_runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
+         self.layer_info: dict[str, tuple[str, list[str]]] = {}
++        self.use_index_select = None
++        self.reported_select = False
+         self.registry_summary: dict[str, set] = {}
+ 
+ 
+@@ -154,6 +160,19 @@
+ 
+                 buf_cos, buf_sin = group_buffers
+                 num_tokens = pos_tensor.size(0)
++                if _ROPE_STATE.use_index_select is None:
++                    _ROPE_STATE.use_index_select = envs.v41_a3_enabled("ROPE_INDEX_SELECT")
++                if _ROPE_STATE.use_index_select and pos_tensor.ndim == 1:
++                    indices = pos_tensor.to(torch.long)
++                    cos = (buf_cos if draft_index is None else buf_cos[draft_index - 1])[:num_tokens]
++                    sin = (buf_sin if draft_index is None else buf_sin[draft_index - 1])[:num_tokens]
++                    torch.index_select(full_rope_cos, 0, indices, out=cos)
++                    torch.index_select(full_rope_sin, 0, indices, out=sin)
++                    batch_result[config_key][group_name] = (cos, sin)
++                    if not _ROPE_STATE.reported_select:
++                        _perf_logger.info_once("[v41-perf] RoPE index_select active")
++                        _ROPE_STATE.reported_select = True
++                    continue
+ 
+                 # This is semantically equivalent to the previous
+                 # `full_rope_cos[pos_tensor] / full_rope_sin[pos_tensor]`

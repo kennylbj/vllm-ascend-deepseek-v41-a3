@@ -7,6 +7,8 @@ vLLM `v0.34.0`(`62d4bc3`)。补丁只改 Python,镜像里预编译的 `.so` 照�
 scripts/patches/vllm-ascend-v0.34.0rc1/
 ├── 0001-kvpool-lookup-error.patch
 ├── 0002-kvpool-lookup-metrics.patch
+├── 0101 … 0107   # A3 性能补丁
+├── series.original.conf
 ├── series.conf
 └── README.md
 
@@ -24,11 +26,15 @@ scripts/patches/vllm-62d4bc3/
 调度器调用处没有捕获。补丁让错误应答和解码失败都返回零命中,并补发送超时,
 把关闭时对服务线程的 `join` 限制在 5 秒内。接收超时、失败后重建客户端和服务端轮询上游已有。
 
-`serve.sh` 在启用 KV offload 时先执行 `apply_patches.sh verify`,校验不过拒绝启动。
+`serve.sh` 每次启动引擎前执行 `apply_patches.sh verify`,校验不过拒绝启动。
 
 ### 0002 · 查询指标(vllm-ascend,可选)
 
 保留 `vllm:ascend_store_lookup_{count,seconds}_total`(次数含失败的调用)。只影响观测。
+
+### Ascend 0101–0107 · A3 推理优化
+
+依次注册开关、缓存 DSA 静态元数据、合并槽位映射、优化整数计算、改进 RoPE 查询、融合 QNorm 动态量化、分片 Engram WKV。参考 [CJYLZS A2](https://github.com/CJYLZS/vllm-ascend-deepseek-v41-a2) 的优化方向，按 rc1 的 A3 路径实现。静态编译及 renderer 由启动脚本配置。详见[适用条件与回退](performance-1214.md)。
 
 ### vLLM 0001 · DeepSeek V4.1 prompt 编码安全
 
@@ -53,7 +59,7 @@ scripts/patches/vllm-62d4bc3/
 
 | 补丁 | 原因 |
 |---|---|
-| `0001-envs-gates`、`0002-dsa-v41`、`0004-model-opts`、`0005-packed-cache-slot-mapping-scalar` | 针对 rc2 代码的性能改动,未移植;对应的 `VLLM_ASCEND_V41_*` 开关一并删除 |
+| `0001-envs-gates`、`0002-dsa-v41`、`0004-model-opts`、`0005-packed-cache-slot-mapping-scalar` | 已移除旧 rc2 实现，rc1 的实现和启用条件见 0101–0107 |
 | `0101-kvpool-mrv2-resume`、`0102-engram-lookback-safe-address` | 上游已覆盖 |
 | `0103-kvpool-lookup-timeout` | 超时与重连上游已有,其余并入上面的 0001、0002 |
 | `0003-dsa-v1-o-proj-2d` | 此前已移除:V4.1 不执行该路径 |

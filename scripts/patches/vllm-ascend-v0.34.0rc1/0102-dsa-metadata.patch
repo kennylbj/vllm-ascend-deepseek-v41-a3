@@ -1,0 +1,139 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -29,6 +29,9 @@
+ )
+ from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
+ 
++from vllm.logger import init_logger
++
++from vllm_ascend import envs
+ from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.attention.dsa_v1 import (
+     AscendDSABackend,
+@@ -291,6 +294,9 @@
+     quantize_done: Any = None
+ 
+ 
++_perf_logger = init_logger(__name__)
++
++
+ def compressed_slot_mapping(slot_mapping: torch.Tensor, ratio: int) -> torch.Tensor:
+     """Convert original-token physical slots to completed compressed slots.
+ 
+@@ -911,6 +917,13 @@
+         text_config = vllm_config.model_config.hf_text_config
+         window_size = int(_config_value(text_config, "sliding_window", 0))
+         self._window_size = window_size
++        self._fast_meta = envs.v41_a3_enabled("DSA_METADATA_OPT")
++        self._index_values = {}
++        if self._fast_meta:
++            # Per builder, immutable for its lifetime. No step-dependent tensor is retained.
++            self._zero_i32 = torch.zeros((), dtype=torch.int32, device=device)
++            self._zero_i64 = torch.zeros((), dtype=torch.int64, device=device)
++            _perf_logger.info_once("[v41-perf] DSA metadata cache enabled")
+         spec = getattr(vllm_config, "speculative_config", None)
+         self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
+         if self._cache_kind == "swa":
+@@ -1056,6 +1069,13 @@
+         else:
+             run()
+         return buffer
++
++    def _index_value(self, name: str) -> int:
++        if not self._fast_meta:
++            return int(_config_value(self.vllm_config.model_config.hf_text_config, name))
++        if name not in self._index_values:
++            self._index_values[name] = int(_config_value(self.vllm_config.model_config.hf_text_config, name))
++        return self._index_values[name]
+ 
+     def _build_batch_metadata(self, common, num_reqs, num_actual_reqs, num_input_tokens):
+         self._seq_lens[:num_reqs].copy_(common.seq_lens[:num_reqs])
+@@ -1454,27 +1474,29 @@
+                 query_lens = ends - starts
+                 live = torch.arange(req.num_reqs, device=starts.device) < req.num_actual_reqs
+                 used = (ends.clamp_max(req.num_actual_tokens) - starts).clamp_min(0)
+-                used = torch.where(live, used, 0)
++                used = torch.where(live, used, self._zero_i32 if self._fast_meta else 0)
+                 if skip_ring_update:
+                     used = torch.zeros_like(used)
+                 ring_meta[0].copy_((req.seq_lens - query_lens).clamp_min(0))
+                 ring_meta[1].copy_(used)
+                 ring_meta[2].copy_(starts)
+                 ring_meta[3].copy_(starts)
+-                ring_meta[4].copy_(torch.where(used > 0, common.block_table_tensor[: req.num_reqs, 0], 0))
++                block_ids = common.block_table_tensor[: req.num_reqs, 0]
++                if self._fast_meta and block_ids.dtype == ring_meta.dtype:
++                    torch.where(used > 0, block_ids, self._zero_i32, out=ring_meta[4])
++                else:
++                    ring_meta[4].copy_(torch.where(used > 0, block_ids, 0))
+                 valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
+                 valid = torch.arange(req.num_input_tokens, device=input_positions.device) < valid_end
+                 complete = (input_positions.remainder(2) == 1) & valid
+                 if skip_ring_update:
+                     complete = torch.zeros_like(complete)
+                 self._c2_complete_mask[: req.num_input_tokens].copy_(complete)
+-                self._c2_source_positions[: req.num_input_tokens].copy_(
+-                    torch.where(
+-                        complete,
+-                        input_positions - 1,
+-                        torch.zeros_like(input_positions),
+-                    )
+-                )
++                source = self._c2_source_positions[: req.num_input_tokens]
++                if self._fast_meta and input_positions.dtype == source.dtype:
++                    torch.where(complete, input_positions - 1, self._zero_i64, out=source)
++                else:
++                    source.copy_(torch.where(complete, input_positions - 1, torch.zeros_like(input_positions)))
+                 if full_source_cos is not None and full_source_sin is not None:
+                     gather_idx = (
+                         self._c2_source_positions[: req.num_input_tokens]
+@@ -1551,12 +1573,12 @@
+         n_local_heads = int(
+             kwargs.get(
+                 "num_query_heads",
+-                int(_config_value(text_config, "num_attention_heads"))
++                self._index_value("num_attention_heads")
+                 // self.vllm_config.parallel_config.tensor_parallel_size,
+             )
+         )
+-        head_dim = int(_config_value(text_config, "head_dim"))
+-        index_topk = int(_config_value(text_config, "index_topk"))
++        head_dim = self._index_value("head_dim")
++        index_topk = self._index_value("index_topk")
+         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
+         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
+         if (
+@@ -1763,7 +1785,7 @@
+ 
+     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
+         text_config = self.vllm_config.model_config.hf_text_config
+-        index_topk = int(_config_value(text_config, "index_topk"))
++        index_topk = self._index_value("index_topk")
+         if self._supports_device_ops and req.cache_kind == "index_k":
+             residual = req.cmp_residual
+ 
+@@ -1794,9 +1816,9 @@
+                         batch_size=req.num_reqs,
+                         max_seqlen_q=-1,
+                         max_seqlen_k=-1,
+-                        num_heads_q=int(_config_value(text_config, "index_n_heads")),
++                        num_heads_q=self._index_value("index_n_heads"),
+                         num_heads_k=1,
+-                        head_dim=int(_config_value(text_config, "index_head_dim")),
++                        head_dim=self._index_value("index_head_dim"),
+                         topk=index_topk,
+                         mask_mode=3,
+                         cmp_ratio=req.compress_ratio,
+@@ -1810,9 +1832,9 @@
+ 
+                 def build_qli_metadata() -> None:
+                     value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+-                        int(_config_value(text_config, "index_n_heads")),
++                        self._index_value("index_n_heads"),
+                         1,
+-                        int(_config_value(text_config, "index_head_dim")),
++                        self._index_value("index_head_dim"),
+                         index_topk,
+                         2,
+                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),

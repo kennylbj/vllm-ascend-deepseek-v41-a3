@@ -217,6 +217,7 @@ build_run_args() {
     warn "模型目录不存在: $DSV41_MODEL"
   fi
 
+  mount_same_path "$DSV41_STATE_DIR/static-kernel"
   mkdir -p "$DSV41_STATE_DIR/cache" "$DSV41_STATE_DIR/ascend"
   RUN_ARGS+=(-v "$DSV41_STATE_DIR/cache:/root/.cache" -v "$DSV41_STATE_DIR/ascend:/root/ascend")
 
@@ -346,7 +347,7 @@ cmd_up() {
 
   if [ "$DSV41_SKIP_PATCHES" != "1" ]; then
     info "应用补丁（幂等）"
-    "$DSV41_DOCKER_BIN" exec -e DSV41_ROOTFS=/ -w "$DSV41_PROJECT_ROOT" "$DSV41_CONTAINER" \
+    "$DSV41_DOCKER_BIN" exec -e DSV41_ROOTFS=/ -e DSV41_ORIGINAL_PATCHES -w "$DSV41_PROJECT_ROOT" "$DSV41_CONTAINER" \
       bash "$SELF_DIR/apply_patches.sh" apply
   fi
   if [ "$DSV41_KV_OFFLOAD" = 1 ]; then

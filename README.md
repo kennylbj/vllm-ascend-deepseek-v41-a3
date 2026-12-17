@@ -1,12 +1,16 @@
 # vllm-ascend-deepseek-v41-a3
 
-**在单台 8×Ascend 910C（A3，16 die）上原生部署 DeepSeek-V4.1-Flash-1017-w8a8 的完整方案。**
-默认不依赖 docker（rootfs 直跑）；也提供 **docker 运行时**，适合离线 / 旧 glibc 宿主
-（如 Kylin V10）。rootfs、启动参数、优化补丁、watchdog、压测与排障脚本全部放在本仓库。
+**首选 DeepSeek-V4.1-Flash-1214-w4a8-Ascend，兼容 DeepSeek-V4.1-Flash-1017-w8a8。**
+1214 W4A8 已在单机 8×Ascend 910C（A3，16 die）上成功部署运行。建议使用 Docker，另保留原生 rootfs 路径。
+本次新增优化的性能和数值正确性尚待生产服务器验证。
 
-> Native, reproducible deployment of **DeepSeek-V4.1-Flash-1017-w8a8** on one
-> 8-card Ascend A3 node with vLLM Ascend v0.34.0rc1 — no Docker, just an
-> extracted rootfs plus a hardened launcher.
+> DeepSeek-V4.1-Flash-1214-w4a8-Ascend is the preferred model on one 8-card
+> Ascend A3 node. Existing 1017 W8A8 deployments remain supported. The new
+> performance profile defaults to `optimized`. Its performance is pending A3 validation.
+
+**升级现有部署**请保留原 `DSV41_MODEL` 和本地配置。新旧部署均默认开启 `optimized`。
+补丁序列和静态编译挂载已变更，首次升级请按[升级、验收与回退](docs/performance-1214.md)
+重建容器。后续可设置 `DSV41_PERF_PROFILE=baseline` 并重启服务关闭全部新增优化。
 
 ---
 
@@ -35,8 +39,11 @@
   各 rank 的吞吐、KV 饱和，用于前后对比（`docs/performance.md` 第 7 节）。
 - **无人值守**：`watchdog.sh` 轮询 `/health`，宽限期 + 自动重启 + 日志轮转。
 - **可观测 / 可验证**：冒烟测试、2K 吞吐压测、8K 推测解码接受率压测。
+- **A3 性能优化**覆盖静态编译、每 API 进程 4 个 renderer 线程、DSA 元数据、Triton 槽位映射及标量计算、RoPE、条件 QNorm 量化融合与 Engram WKV 分片。见[开关与适用条件](docs/performance-1214.md)。
 
-## 实测吞吐
+## 历史实测吞吐（1017 W8A8，DP2/TP8）
+
+以下数据含冷启动和显存，均来自旧部署。当前 1214 W4A8 默认 DP4/TP4 的数据需重新采集。
 
 单机 8×910C（DP2/TP8），`completions` 接口，约 2K prompt / 256 output，
 temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（默认批次现为
@@ -75,7 +82,8 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 | vLLM Ascend | 0.34.0rc1（`f76408ca5`） |
 | torch / torch_npu | 2.10.0+cpu / 2.10.0.post7 |
 | transformers | 5.14.1 |
-| 权重 | `Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8`，W8A8_DYNAMIC，728 GB / 142 shard |
+| 首选权重 | [x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend](https://www.modelscope.cn/models/x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend)，路由专家 W4A8，注意力投影 W8A8 |
+| 兼容权重 | `Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8`，W8A8_DYNAMIC，728 GB / 142 shard |
 | 上下文 | 默认 360,448 tokens（`DSV41_MAX_MODEL_LEN`，可调至 1,048,576） |
 | 服务名 | `dsv41`（必须与客户端 `model` 一致） |
 
@@ -111,6 +119,8 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 │   ├── patch_utils.py           # 补丁状态判定（含 gate 默认值归一化）
 │   ├── prefix_router.py         # external LB 前缀 / KV 感知路由器
 │   ├── analyze_serve_log.py     # serve 日志分析（停顿 / lockstep / KV），只读
+│   ├── performance.sh           # 性能配置与静态编译目录
+│   ├── bench_performance.py     # 冷热前缀、四路并发、分 rank 指标
 │   ├── bench_2k.py              # 2K prompt 吞吐（单前缀）
 │   ├── bench_8k.py              # 8K prompt + 接受率（单前缀）
 │   ├── bench_dual.py            # 双前缀 DP2 并发吞吐
@@ -128,46 +138,50 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 
 ## 快速开始
 
-> 需要 root（或对 rootfs 目录与 NPU 设备有权限的账号），约 750 GB 权重空间、
-> 25 GB 以上空闲空间用于 rootfs。
->
-> **离线服务器 / 宿主 glibc < 2.35（如 Kylin V10）**：不要走下面的 rootfs 流程，
-> 直接看 [`docs/offline-deployment.md`](docs/offline-deployment.md)（`DSV41_RUNTIME=docker`）。
+以下为新建 Docker 部署，要求已加载 `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` 并有设备和 Docker 权限。使用项目根目录，详见[离线部署](docs/offline-deployment.md)。选择原生 rootfs 时使用[原生部署指南](docs/deployment.md)，该路径尚未在本版本验收。
+
+### 准备权重
+
+建议在本地 NVMe 单独预留 700 GiB 以上供 1214 下载及重组，镜像、缓存和旧模型另计。离线节点先从联网机复制整个目录。已有完整权重可跳过下载与重组。
 
 ```bash
-git clone <this-repo> vllm-ascend-deepseek-v41-a3
-cd vllm-ascend-deepseek-v41-a3
+modelscope download --model x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend \
+  --local_dir /data/DeepSeek-V4.1-Flash-1214-w4a8-Ascend
+(
+  set -e
+  cd /data/DeepSeek-V4.1-Flash-1214-w4a8-Ascend
+  sha256sum -c SHA256SUMS
+  bash engram_int8/reassemble_engram_weights.sh
+  test -s engram_int8/layers_1_engram_embed.weight.safetensors
+  test -s engram_int8/layers_14_engram_embed.weight.safetensors
+  test -s engram_extra.safetensors
+  test -s optional/quarot.safetensors
+)
+```
 
-# 1) 配置（至少确认 ROOTFS / MODEL / API KEY）
-cp config/dsv41.env.example config/dsv41.local.env
+只有 `.part-*` 分片时无法加载。请保留 scale、视觉、MTP、索引、量化描述和 optional 等配套文件。使用 `--quantization ascend`，无需修改模型 JSON。继续使用 1017 W8A8 时，将 `DSV41_MODEL` 指向原目录，跳过上述 1214 专用步骤。
+
+### 启动与检查
+
+```bash
+# 仅首次配置，修改模型路径、状态目录和 API 密钥
+cp -n config/dsv41.docker.env.example config/dsv41.local.env
 $EDITOR config/dsv41.local.env
-
-# 2) 下载权重（约 728 GB）
-pip install modelscope
-modelscope download --model Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8 \
-  --local_dir models/DeepSeek-V4.1-Flash-1017-w8a8
-# 若用仓库内目录，请在 config/dsv41.local.env 设置：
-#   DSV41_MODEL=$PWD/models/DeepSeek-V4.1-Flash-1017-w8a8
-
-# 3) 解包 v0.34.0rc1-a3 rootfs（自动处理 OCI whiteout；该路径尚未在本版本上验收）
-bash scripts/setup_rootfs.sh
-
-# 4) 应用补丁（幂等）
-bash scripts/apply_patches.sh apply
+bash scripts/container.sh up
 bash scripts/apply_patches.sh verify
-
-# 5) 只读预检（硬件 / rootfs / 权重 / 补丁 / 端口）
-bash scripts/doctor.sh
-
-# 6) 启动服务（首次约 6 分钟）
-#    默认 external 模式：router 8021 + supervisor 8020 + rank 8022–8025
+bash scripts/doctor.sh --probe
 bash scripts/serve.sh
 STATUS=1 bash scripts/serve.sh
+```
 
-# 7) 验证
+首次静态编译可能延长启动时间。等 `/health` 返回 HTTP 200 后，在有测试依赖的主机上执行以下命令。默认 external 模式使用 router 8021、supervisor 8020、rank 8022–8025。
+
+```bash
+. scripts/common.sh
+export DSV41_BASE_URL="http://127.0.0.1:$DSV41_PORT"
 python3 tests/smoke_test.py
-curl --noproxy '*' http://127.0.0.1:8021/router/stats \
-  -H "Authorization: Bearer $DSV41_API_KEY"
+bash scripts/doctor.sh
+curl --noproxy '*' "$DSV41_BASE_URL/router/stats" -H "Authorization: Bearer $DSV41_API_KEY"
 ```
 
 生产环境建议由 watchdog 托管：
@@ -222,7 +236,8 @@ curl --noproxy '*' http://127.0.0.1:8021/v1/chat/completions \
 | [offline-deployment.md](docs/offline-deployment.md) | 离线服务器 + 旧 glibc 宿主：docker 运行时完整部署指南 |
 | [deployment.md](docs/deployment.md) | 从零到可服务的完整步骤与校验点（rootfs 直跑） |
 | [architecture.md](docs/architecture.md) | rootfs 隔离、DP/TP 进程拓扑、端口与 PID |
-| [performance.md](docs/performance.md) | 实测吞吐、显存模型、每个参数的收益与代价 |
+| [performance-1214.md](docs/performance-1214.md) | 1214 优化开关、一次升级、压测、验收与回退 |
+| [performance.md](docs/performance.md) | 1017 历史吞吐、显存模型、每个参数的收益与代价 |
 | [patches.md](docs/patches.md) | vLLM 与 Ascend 补丁和验收 |
 | [troubleshooting.md](docs/troubleshooting.md) | 症状 → 原因 → 修复 |
 | [api.md](docs/api.md) | OpenAI 兼容接口、SDK、Claude Code |

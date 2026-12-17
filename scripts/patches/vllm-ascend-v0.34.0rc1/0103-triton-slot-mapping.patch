@@ -1,0 +1,73 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -918,6 +918,17 @@
+         window_size = int(_config_value(text_config, "sliding_window", 0))
+         self._window_size = window_size
+         self._fast_meta = envs.v41_a3_enabled("DSA_METADATA_OPT")
++        self._packed_slots = None
++        self._reported_slots = False
++        if envs.v41_a3_enabled("TRITON_SLOT_MAPPING"):
++            from vllm.triton_utils import HAS_TRITON
++
++            if HAS_TRITON:
++                from vllm_ascend.ops.triton.packed_cache_slot_mapping import build_packed_cache_slot_mapping
++
++                self._packed_slots = build_packed_cache_slot_mapping
++            else:
++                _perf_logger.warning_once("[v41-perf] slot mapping fallback: Triton unavailable")
+         self._index_values = {}
+         if self._fast_meta:
+             # Per builder, immutable for its lifetime. No step-dependent tensor is retained.
+@@ -1208,11 +1219,41 @@
+             # group owns a distinct mapping buffer.
+             slot_key = f"slot:coordinates:c{req.compress_ratio}:b{req.storage_block_size}"
+             flat_slot_key = f"slot:flat:c{req.compress_ratio}:b{req.storage_block_size}"
++            skip = bool(kwargs.get("skip_ring_state_update", False))
++            if self._packed_slots is not None:
++                # Sharing is restricted to the runner's current KV group and build.
++                suffix = (compressed, skip, req.num_input_tokens, req.num_actual_tokens, req.num_actual_reqs)
++                slot_key = (slot_key, suffix)
++                flat_slot_key = (flat_slot_key, suffix)
+             prepared_slots = self.common_v41_metadata.get(slot_key)
+             prepared_flat_slots = self.common_v41_metadata.get(flat_slot_key)
+             if prepared_slots is None or prepared_flat_slots is None:
+                 active_slots = common.slot_mapping[: req.num_input_tokens]
+-                if self._uses_a5_packed_cache and active_slots.device.type == "npu":
++                ratio = req.compress_ratio if compressed else 1
++                if (
++                    self._packed_slots is not None
++                    and active_slots.device.type == "npu"
++                    and req.positions is not None
++                    and req.positions.ndim == 1
++                    and req.positions.numel() >= req.num_input_tokens
++                    and req.positions.device == active_slots.device == common.query_start_loc.device
++                    and active_slots.numel() >= req.num_input_tokens
++                    and ratio in (1, 2)
++                    and req.storage_block_size > 0
++                    and not self._uses_a5_packed_cache
++                ):
++                    # Pass raw slots. The kernel handles C2 compression and masks padded tails.
++                    prepared_slots, prepared_flat_slots = self._packed_slots(
++                        active_slots, req.positions, common.query_start_loc,
++                        req.num_input_tokens, req.num_actual_reqs, req.num_actual_tokens,
++                        req.storage_block_size, ratio, skip_update=skip,
++                        coordinates_output=self._slot_mapping_2d[: req.num_input_tokens],
++                        flat_output=self._flat_slot_mapping[: req.num_input_tokens],
++                    )
++                    if not self._reported_slots:
++                        _perf_logger.info_once("[v41-perf] Triton slot mapping active")
++                        self._reported_slots = True
++                elif self._uses_a5_packed_cache and active_slots.device.type == "npu":
+                     assert self._device_backend is not None
+                     prepared_slots, prepared_flat_slots = self._device_backend.build_packed_cache_slot_mapping(
+                         active_slots,
+@@ -1228,6 +1269,8 @@
+                         flat_output=self._flat_slot_mapping[: req.num_input_tokens],
+                     )
+                 else:
++                    if self._packed_slots is not None:
++                        _perf_logger.info_once("[v41-perf] slot mapping fallback: missing positions or unsupported layout")
+                     if compressed and req.compress_ratio != 1:
+                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
+                     # The common slot-mapping producer already marks padding as PAD.
