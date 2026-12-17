@@ -4,6 +4,8 @@
 
 ## 一次升级
 
+**生产环境请优先采用[静态算子快照升级与回滚流程](startup-a3.md)**，保留旧容器和原路径。下方原地重建命令适用于可以丢弃容器可写层的环境。
+
 保留 `config/dsv41.local.env`，尤其是 `DSV41_MODEL`、端口和密钥。未配置 `DSV41_PERF_PROFILE` 的旧部署也会启用 `optimized`。只有没有配置模型路径时才自动选择项目 `models/` 内的 1214，若仅有旧的 1017 W8A8 目录则沿用。1214 的完整下载、校验和 Engram 重组见 [README](../README.md#准备权重)。
 
 先在维护窗口停止接入流量。以下命令适用于手工管理的 Docker 部署。若由 systemd 托管，先停止相应单元，验收结束后再交回托管。**`recreate` 会删除原推理容器的可写层并重建本部署的 MetaService。** 先核对容器名、镜像、磁盘及挂载，备份容器内自行安装的内容。权重、配置、日志和需要持久化的缓存应在宿主目录。
@@ -18,7 +20,7 @@ bash scripts/apply_patches.sh --deployment verify
 bash scripts/doctor.sh --probe
 ```
 
-默认应有 9 个 Ascend 补丁和 2 个 vLLM 补丁，16 个逻辑设备。检查模型、镜像 ID、静态缓存路径、索引和 Engram 文件。自检失败先查看原因。新建容器使用 `up` 即可。旧容器的 `up` 无法替换挂载或旧安装记录。原生部署请使用[干净的 rc1 rootfs](deployment.md) 并执行 `apply`、`verify`，本版本的原生路径尚未实机验收。
+默认应有 10 个 Ascend 补丁和 3 个 vLLM 补丁，16 个逻辑设备。检查模型、镜像 ID、静态缓存路径、索引和 Engram 文件。自检失败先查看原因。新建容器使用 `up` 即可。旧容器的 `up` 无法替换挂载或旧安装记录。原生部署请使用[干净的 rc1 rootfs](deployment.md) 并执行 `apply`、`verify`，本版本的原生路径尚未实机验收。
 
 ```bash
 bash scripts/serve.sh
@@ -31,11 +33,14 @@ bash scripts/doctor.sh
 
 ## 配置和实际运行
 
-`DSV41_PERF_PROFILE=optimized` 是所有部署的默认值。下表配置可独立覆盖，布尔值仅接受 0、1。`baseline` 强制关闭七个布尔开关，并恢复每个 API 进程 1 个 renderer 线程。两种配置都显式关闭 SuperKernel、NPUGraph Ex。请移除 `DSV41_EXTRA_SERVE_ARGS` 中重复的 renderer、additional-config 或 compilation-config 参数。
+`DSV41_PERF_PROFILE=optimized` 是所有部署的默认值。下表配置可独立覆盖，布尔值仅接受 0、1。`baseline` 强制关闭性能开关、快照和 KV 对齐，并恢复每个 API 进程 1 个 renderer 线程。两种配置都显式关闭 SuperKernel、NPUGraph Ex。请移除 `DSV41_EXTRA_SERVE_ARGS` 中重复的 renderer、additional-config 或 compilation-config 参数。
 
 | 变量 | 默认值 | 覆盖范围与限制 |
 |---|---:|---|
 | `DSV41_STATIC_KERNEL` | 1 | 静态算子编译，首次生成缓存需要额外时间和磁盘 |
+| `DSV41_STATIC_KERNEL_FAST_RELOAD` | 1 | 兼容的 A3 快照可跳过逐桶静态编译和安装 |
+| `DSV41_KV_BLOCK_ALIGNMENT` | 64 | 动态探测后向下对齐，0 保持原规划 |
+| `DSV41_DECODE_BUCKETS` | 32 | 保留现有图配置，15 使用稀疏请求桶 |
 | `DSV41_RENDERER_NUM_WORKERS` | 4 | 每个 API 进程的渲染线程，设 1 恢复原值，留意 CPU 争用 |
 | `DSV41_DSA_METADATA_OPT` | 1 | 按 builder 缓存固定配置和设备常量，动态位置、掩码和长度逐步重算 |
 | `DSV41_TRITON_SLOT_MAPPING` | 1 | 合并平面地址和二维坐标生成。缺少 positions、设备或布局不兼容时沿用原路径 |

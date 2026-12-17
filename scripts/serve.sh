@@ -54,7 +54,8 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_TOKENIZER_MODE:=deepseek_v41}"
 : "${DSV41_REASONING_PARSER:=deepseek_v41}"
 : "${DSV41_TOOL_CALL_PARSER:=deepseek_v41}"
-: "${DSV41_CUDAGRAPH_SIZES:=1,2,4,6,8,12,16,18,24,30,32,40,48,54,56,64,72,78,80,88,96,102,104,112,120,126,128,136,144,150,152,160,168,174,176,184,192}"
+DEFAULT_GRAPH_SIZES=1,2,4,6,8,12,16,18,24,30,32,40,48,54,56,64,72,78,80,88,96,102,104,112,120,126,128,136,144,150,152,160,168,174,176,184,192
+: "${DSV41_CUDAGRAPH_SIZES:=$DEFAULT_GRAPH_SIZES}"
 : "${DSV41_EXTRA_SERVE_ARGS:=}"
 
 : "${DSV41_LB_MODE:=internal}"                 # internal | external
@@ -288,6 +289,7 @@ print("npu_count", torch.npu.device_count())
 import vllm, vllm_ascend
 from vllm_ascend.device.device_config import get_ascend_device_type
 print("Ascend profile", get_ascend_device_type().name)
+print("static kernel reselect", callable(getattr(torch_npu.npu, "_aclnn_reselect_static_kernel_with_path", None)))
 print("vllm", vllm.__version__, "vllm_ascend", getattr(vllm_ascend, "__version__", "?"))
 '
 fi
@@ -295,6 +297,13 @@ fi
 # ---- compose arguments -----------------------------------------------------
 SPEC_JSON=$(printf '{"num_speculative_tokens":%s,"method":"dspark","enforce_eager":false}' "$DSV41_SPEC_TOKENS")
 COMP_JSON=$(printf '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[%s]}' "$DSV41_CUDAGRAPH_SIZES")
+if [ "$DSV41_DECODE_BUCKETS" = 15 ]; then
+  if [ "$DSV41_CUDAGRAPH_SIZES" != "$DEFAULT_GRAPH_SIZES" ] || [ "$DSV41_MAX_NUM_SEQS" != 32 ]; then
+    echo "[serve] 15 桶要求 max_num_seqs=32，不能同时指定自定义 token 桶" >&2
+    exit 1
+  fi
+  COMP_JSON='{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,3,4,5,6,8,10,12,14,16,20,24,28,32]}'
+fi
 LOADER_JSON=$(printf '{"enable_multithread_load":true,"num_threads":%s}' "$DSV41_LOADER_THREADS")
 static=false
 [ "$DSV41_STATIC_KERNEL" = 1 ] && static=true
@@ -436,7 +445,7 @@ DSV41_STATIC_DIR=""
 if [ "$DSV41_STATIC_KERNEL" = 1 ]; then
   dsv41_static_workdir || { echo "[serve] 无法准备静态编译目录" >&2; exit 1; }
 fi
-echo "[v41-perf] requested $DSV41_PERF_SUMMARY cache=${DSV41_STATIC_DIR:-off}" | tee "$LOG_FILE"
+echo "[v41-perf] requested $DSV41_PERF_SUMMARY fast_reload=$DSV41_STATIC_KERNEL_FAST_RELOAD buckets=$DSV41_DECODE_BUCKETS cache=${DSV41_STATIC_DIR:-off}" | tee "$LOG_FILE"
 
 # Change cwd in the engine process only. The router, PID and log paths keep
 # the caller's working directory. Exec preserves the worker PID for cleanup.

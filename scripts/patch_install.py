@@ -148,7 +148,7 @@ class Component:
         self.series = []
         names = set()
         manifest = "series.conf"
-        if self.directory == ASCEND_SERIES and os.environ.get("DSV41_ORIGINAL_PATCHES") == "1":
+        if self.directory in (ASCEND_SERIES, VLLM_SERIES) and os.environ.get("DSV41_ORIGINAL_PATCHES") == "1":
             manifest = "series.original.conf"
         for line in (self.directory / manifest).read_text(encoding="utf-8").splitlines():
             name = line.strip()

@@ -45,6 +45,8 @@ section "性能配置"
 if dsv41_configure_performance; then
   ok "请求配置 $DSV41_PERF_SUMMARY"
   if [ "$DSV41_STATIC_KERNEL" = 1 ]; then
+    ok "快照开关 $DSV41_STATIC_KERNEL_FAST_RELOAD，decode 桶配置 $DSV41_DECODE_BUCKETS"
+    [ -r /usr/local/Ascend/driver/version.info ] || warn "驱动版本不可读，无法验证快照"
     if [ "${VLLM_DISABLE_COMPILE_CACHE:-0}" = 1 ]; then
       warn "VLLM_DISABLE_COMPILE_CACHE=1，静态编译缓存无法复用"
     fi
@@ -266,6 +268,10 @@ if [ -n "$latest" ]; then
       END {print "  图捕获完成或回放 " (graph ? "已观察到" : "暂无证据") \
                  "，静态缓存命中日志 " (hit+0) "，更新日志 " (update+0) "，硬件禁用日志 " (disabled+0)}
     ' "$latest"
+    if command -v python3 >/dev/null; then
+      python3 "$SELF_DIR/analyze_serve_log.py" --startup --buckets "${DSV41_DECODE_BUCKETS:-32}" "$latest" ||
+        warn "启动证据解析失败"
+    fi
   fi
 else
   ok "尚无启动日志，运行状态未知"

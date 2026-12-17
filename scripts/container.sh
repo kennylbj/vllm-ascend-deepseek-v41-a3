@@ -17,6 +17,7 @@
 #
 # Usage:
 #   bash scripts/container.sh up          # create/start + apply patches + Memcache by default
+#   bash scripts/container.sh prepare     # stage idle engine only, no MetaService or NPU job
 #   bash scripts/container.sh status
 #   bash scripts/container.sh exec [--] <cmd...>   # run a command inside
 #   bash scripts/container.sh shell
@@ -350,7 +351,7 @@ cmd_up() {
     "$DSV41_DOCKER_BIN" exec -e DSV41_ROOTFS=/ -e DSV41_ORIGINAL_PATCHES -w "$DSV41_PROJECT_ROOT" "$DSV41_CONTAINER" \
       bash "$SELF_DIR/apply_patches.sh" --deployment apply
   fi
-  if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
+  if [ "$DSV41_KV_OFFLOAD" = 1 ] && [ "${1:-up}" != prepare ]; then
     kv_meta_up "$want"
   fi
   info "✅ 容器就绪: $DSV41_CONTAINER"
@@ -392,6 +393,7 @@ cmd_status() {
 
 case "${1:-status}" in
   up)         cmd_up ;;
+  prepare)    cmd_up prepare ;;
   down)       cmd_down ;;
   recreate)   cmd_recreate ;;
   status)     cmd_status ;;
@@ -400,5 +402,5 @@ case "${1:-status}" in
   print-cmd)  cmd_print_cmd ;;
   print-args) cmd_print_args ;;
   -h|--help)  sed -n '2,39p' "$0" ;;
-  *) echo "用法: $0 {up|down|recreate|status|exec|shell|print-cmd|print-args}" >&2; exit 1 ;;
+  *) echo "用法: $0 {prepare|up|down|recreate|status|exec|shell|print-cmd|print-args}" >&2; exit 1 ;;
 esac

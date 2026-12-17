@@ -35,6 +35,8 @@ if [[ "$1" == */patch_install.py ]]; then
 fi
 if [ "$1" = -m ]; then
   printf '%s\\n' "$PWD" "$@" > "$DSV41_RESULTS/args"
+  printf '%s\\n' "$VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD" "$DSV41_KV_BLOCK_ALIGNMENT" \\
+    "$VLLM_ASCEND_STATIC_KERNEL_INSTALL_CACHE_DIR" "$TRITON_CACHE_DIR" "$NUMBA_CACHE_DIR" > "$DSV41_RESULTS/cache-env"
   env | grep '^VLLM_ASCEND_V41_' > "$DSV41_RESULTS/gates"
   exit 0
 fi
@@ -83,6 +85,39 @@ exec """ + shlex.quote(sys.executable) + ' "$@"\n')
         self.launch(False, DSV41_ROPE_INDEX_SELECT="maybe")
         self.launch(False, DSV41_ORIGINAL_PATCHES="1")
         self.launch(DSV41_PERF_PROFILE="baseline", DSV41_ORIGINAL_PATCHES="1")
+
+    def test_snapshot_flags_and_buckets(self):
+        def settings():
+            return (self.home / "cache-env").read_text().splitlines()
+
+        def graph():
+            args = (self.home / "args").read_text().splitlines()
+            return json.loads(args[args.index("--compilation-config") + 1])
+
+        cwd = self.launch()[0]
+        self.assertEqual(settings(), ["1", "64", cwd + "/static_kernel_install_cache",
+                                      cwd + "/triton", cwd + "/numba"])
+        self.assertEqual({(n + 5) // 6 for n in graph()["cudagraph_capture_sizes"]}, set(range(1, 33)))
+        self.assertEqual(self.launch(DSV41_STATIC_KERNEL_FAST_RELOAD="0")[0], cwd)
+        self.assertEqual(settings()[0], "0")
+        marker = self.home / "static-kernel/disable-fast-reload"
+        marker.touch()
+        self.assertEqual(self.launch()[0], cwd)
+        self.assertEqual(settings()[0], "0")
+        marker.unlink()
+        self.assertNotEqual(self.launch(DSV41_KV_BLOCK_ALIGNMENT="0")[0], cwd)
+        self.assertNotEqual(self.launch(DSV41_DECODE_BUCKETS="15")[0], cwd)
+        self.assertNotIn("cudagraph_capture_sizes", graph())
+        self.assertEqual(graph()["decode_cudagraph_capture_request_sizes"],
+                         [1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32])
+        self.launch(DSV41_PERF_PROFILE="baseline")
+        self.assertEqual(settings()[:2], ["0", "0"])
+        self.launch(VLLM_DISABLE_COMPILE_CACHE="1")
+        self.assertEqual(settings()[:2], ["0", "0"])
+        self.launch(False, DSV41_DECODE_BUCKETS="15", DSV41_CUDAGRAPH_SIZES="2,4")
+        self.launch(False, DSV41_DECODE_BUCKETS="16")
+        self.launch(False, DSV41_KV_BLOCK_ALIGNMENT="-64")
+        self.launch(False, DSV41_STATIC_KERNEL_FAST_RELOAD="2")
 
     def test_templates(self):
         for file in (ROOT / "config").glob("*.env.example"):

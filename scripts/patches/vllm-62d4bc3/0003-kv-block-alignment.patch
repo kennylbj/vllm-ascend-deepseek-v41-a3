@@ -1,0 +1,63 @@
+diff --git a/vllm/v1/core/kv_cache_planning.py b/vllm/v1/core/kv_cache_planning.py
+--- a/vllm/v1/core/kv_cache_planning.py
++++ b/vllm/v1/core/kv_cache_planning.py
+@@ -3,6 +3,7 @@
+ """KV cache planning: grouping, sizing, and memory-fit logic."""
+
+ import math
++import os
+ from collections import defaultdict
+ from collections.abc import Callable, Iterable, Sequence
+ from dataclasses import replace
+@@ -1562,6 +1563,41 @@
+     return projected_groups
+
+
++def _v41_aligned_blocks(builder, config, groups_per_worker, natural: int) -> int:
++    """Round down before rebuilding layout. Never override a profiled budget."""
++    if os.environ.get("DSV41_KV_BLOCK_ALIGNMENT") != "64":
++        return natural
++    cache = config.cache_config
++    model = config.model_config
++    parallel = config.parallel_config
++    if (
++        cache.num_gpu_blocks_override is not None
++        or cache.kv_cache_memory_bytes is not None
++        or cache.enable_extensible_kv_cache
++        or model.original_max_model_len == -1
++        or model.quantization != "ascend"
++        or "DeepseekV41ForCausalLM" not in (model.hf_config.architectures or [])
++        or (parallel.data_parallel_size, parallel.tensor_parallel_size, parallel.pipeline_parallel_size) != (4, 4, 1)
++        or os.getenv("VLLM_ENABLE_STARTUP_PLAN", "0") != "0"
++        or not all(groups_per_worker)
++    ):
++        return natural
++    from vllm_ascend.device.device_config import get_ascend_device_type
++    from vllm_ascend.device.hardware import AscendDeviceType
++
++    if get_ascend_device_type() != AscendDeviceType.A3:
++        return natural
++    aligned = natural // 64 * 64
++    for groups in groups_per_worker:
++        # The block pool always reserves a null block.
++        available = (aligned - 1) * _pool_bytes_per_block_from_builder(builder, config, groups)
++        if aligned <= 1 or available < _max_memory_usage_bytes_from_groups(builder, config, groups):
++            logger.info("[v41-kv] alignment skipped for capacity, natural=%d", natural)
++            return natural
++    logger.info("[v41-kv] natural=%d aligned=%d", natural, aligned)
++    return aligned
++
++
+ def get_kv_cache_configs(
+     vllm_config: VllmConfig,
+     kv_cache_specs: list[dict[str, KVCacheSpec]],
+@@ -1686,6 +1722,9 @@
+     min_num_blocks = min(
+         kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
+     )
++    min_num_blocks = _v41_aligned_blocks(
++        builder, vllm_config, projected_groups_per_worker, min_num_blocks
++    )
+     for i, kv_cache_config in enumerate(kv_cache_configs):
+         if kv_cache_config.num_blocks == min_num_blocks:
+             continue

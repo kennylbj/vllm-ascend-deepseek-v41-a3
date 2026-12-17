@@ -95,6 +95,11 @@ elif args[0] == "rm":
                 self.assertNotIn("mmc-meta", self.calls.read_text())
                 self.assertFalse(self.conf.exists())
 
+    def test_prepare_never_starts_metaservice(self):
+        self.assert_ok(self.container("prepare", MOCK_BUSY="1"))
+        self.assertFalse(self.sidecar.exists())
+        self.assertNotIn("mmc-meta", self.calls.read_text())
+
     def test_up_reuses_matching_pool_and_down_cleans_it_after_vllm(self):
         self.assert_ok(self.container())
         self.assert_ok(self.container())
