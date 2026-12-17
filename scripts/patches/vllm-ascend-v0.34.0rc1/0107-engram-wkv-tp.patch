@@ -1,7 +1,7 @@
 diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
 --- a/vllm_ascend/models/deepseek_v41/model.py
 +++ b/vllm_ascend/models/deepseek_v41/model.py
-@@ -1053,7 +1053,11 @@
+@@ -1053,7 +1053,16 @@
          has_engram = _engram_enabled_for_runtime(config, vllm_config)
          self.engram: AscendEngram | None
          if has_engram and not is_draft_layer and self.layer_idx in config.engram_layer_ids:
@@ -9,18 +9,23 @@ diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deeps
 +            self.engram = AscendEngram(
 +                config, quant_config, f"{prefix}.engram",
 +                model_root=vllm_config.model_config.model, layer_idx=self.layer_idx,
-+                dtype=vllm_config.model_config.dtype, sequence_parallel=self.use_sequence_parallel,
++                dtype=vllm_config.model_config.dtype,
++                replicated_rows=(
++                    not self.use_sequence_parallel
++                    and vllm_config.parallel_config.decode_context_parallel_size == 1
++                    and vllm_config.parallel_config.prefill_context_parallel_size == 1
++                ),
 +            )
          else:
              self.engram = None
- 
+
 diff --git a/vllm_ascend/models/deepseek_v41/engram/layer.py b/vllm_ascend/models/deepseek_v41/engram/layer.py
 --- a/vllm_ascend/models/deepseek_v41/engram/layer.py
 +++ b/vllm_ascend/models/deepseek_v41/engram/layer.py
 @@ -6,8 +6,15 @@
  [Side-Effect Policy] Return new hidden states; leave lookup rows/weights intact.
  """
- 
+
 +from pathlib import Path
 +
  import torch
@@ -31,34 +36,43 @@ diff --git a/vllm_ascend/models/deepseek_v41/engram/layer.py b/vllm_ascend/model
 +from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 +from vllm_ascend import envs
  from vllm.model_executor.layers.linear import ReplicatedLinear
- 
+
  from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-@@ -17,22 +24,60 @@
+@@ -17,22 +24,69 @@
  from .common import engram_gate
- 
- 
+
+
 +_perf_logger = init_logger(__name__)
 +
 +
-+def _wkv_tp_size(model_root, layer_idx, dtype, sequence_parallel, out_features, in_features):
++def _wkv_tp_size(model_root, layer_idx, dtype, replicated_rows, out_features, in_features):
 +    if not envs.v41_a3_enabled("ENGRAM_WKV_TP"):
 +        return 1
 +    tp = get_tensor_model_parallel_world_size()
-+    if sequence_parallel or tp <= 1 or out_features % tp or dtype != torch.bfloat16:
-+        _perf_logger.info_once("[v41-perf] Engram WKV fallback: SP=%s TP=%s dtype=%s", sequence_parallel, tp, dtype)
++    if tp <= 1:
 +        return 1
-+    # Only inspect the header. Attention WKV is a separate, quantized projection.
-+    try:
-+        with safe_open(str(Path(model_root) / "engram_extra.safetensors"), framework="pt", device="cpu") as f:
-+            w = f.get_slice(f"layers.{layer_idx}.engram.wkv.weight")
-+            if w.get_dtype() == "BF16" and list(w.get_shape()) == [out_features, in_features]:
-+                _perf_logger.info_once("[v41-perf] Engram WKV active TP=%s", tp)
-+                return tp
-+    except Exception as exc:
-+        _perf_logger.warning_once("[v41-perf] Engram WKV fallback: unreadable header (%s)", type(exc).__name__)
++    # Shape/parallel configuration is shared by all ranks, but file access
++    # can fail locally. Vote before constructing any column-sharded module.
++    compatible = replicated_rows and out_features % tp == 0 and dtype == torch.bfloat16
++    if compatible:
++        try:
++            path = Path(model_root) / "engram_extra.safetensors"
++            with safe_open(str(path), framework="pt", device="cpu") as f:
++                w = f.get_slice(f"layers.{layer_idx}.engram.wkv.weight")
++                compatible = w.get_dtype() == "BF16" and list(w.get_shape()) == [out_features, in_features]
++        except Exception as exc:
++            compatible = False
++            _perf_logger.warning("[v41-perf] Engram WKV layer %s header unavailable (%s)", layer_idx, type(exc).__name__)
++    vote = torch.tensor([int(compatible)], device="cpu", dtype=torch.int32)
++    torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=get_tp_group().cpu_group)
++    if vote.item() == 0:
++        _perf_logger.info_once(
++            "[v41-perf] Engram WKV layer %s fallback: replicated_rows=%s TP=%s dtype=%s or incompatible checkpoint",
++            layer_idx, replicated_rows, tp, dtype,
++        )
 +        return 1
-+    _perf_logger.info_once("[v41-perf] Engram WKV fallback: incompatible checkpoint shape or dtype")
-+    return 1
++    _perf_logger.info_once("[v41-perf] Engram WKV layer %s active TP=%s", layer_idx, tp)
++    return tp
 +
 +
 +def _load_wkv_shard(param, loaded_weight):
@@ -73,10 +87,10 @@ diff --git a/vllm_ascend/models/deepseek_v41/engram/layer.py b/vllm_ascend/model
 +
  class AscendEngram(nn.Module):
      """Consume rows prepared by the v1 runner in the checkpoint residual basis."""
- 
+
 -    def __init__(self, config, quant_config, prefix: str) -> None:
 +    def __init__(self, config, quant_config, prefix: str, *, model_root=None, layer_idx=None,
-+                 dtype=None, sequence_parallel=True) -> None:
++                 dtype=None, replicated_rows=False) -> None:
          super().__init__()
          self.dim = config.hidden_size
          self.hc_mult = config.hc_mult
@@ -91,7 +105,7 @@ diff --git a/vllm_ascend/models/deepseek_v41/engram/layer.py b/vllm_ascend/model
 -        )
 +        in_features = (config.engram_max_ngram_size - 1) * config.engram_n_heads * config.engram_head_dim
 +        out_features = (self.hc_mult + 1) * self.dim
-+        self._wkv_tp = _wkv_tp_size(model_root, layer_idx, dtype, sequence_parallel, out_features, in_features)
++        self._wkv_tp = _wkv_tp_size(model_root, layer_idx, dtype, replicated_rows, out_features, in_features)
 +        if self._wkv_tp > 1:
 +            self.wkv = nn.Linear(in_features, out_features // self._wkv_tp, bias=False, dtype=torch.bfloat16)
 +            self.wkv.weight.weight_loader = _load_wkv_shard
@@ -102,8 +116,8 @@ diff --git a/vllm_ascend/models/deepseek_v41/engram/layer.py b/vllm_ascend/model
 +            )
          self.q_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
          self.k_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
- 
-@@ -44,6 +89,8 @@
+
+@@ -44,6 +98,8 @@
          rotation: torch.Tensor | None,
      ) -> torch.Tensor:
          kv = self.wkv(rows)

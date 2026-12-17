@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -57,22 +57,32 @@ class TestPerformanceOps(TestCase):
     def test_wkv(self):
         rank = Mock()
         envs = SimpleNamespace(v41_a3_enabled=lambda name: True)
-        header = Mock()
-        header.get_shape.return_value = [8, 4]
-        header.get_dtype.return_value = "BF16"
-        opener = Mock()
-        opener.return_value.__enter__ = Mock()
-        opener.return_value.__exit__ = Mock(return_value=False)
-        opener.return_value.__enter__.return_value.get_slice.return_value = header
+        from tempfile import TemporaryDirectory
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+
+        group = SimpleNamespace(cpu_group=object())
         size, load = functions(
             "models/deepseek_v41/engram/layer.py", "_wkv_tp_size", "_load_wkv_shard",
             get_tensor_model_parallel_rank=rank, get_tensor_model_parallel_world_size=lambda: 4,
-            default_weight_loader=torch.Tensor.copy_, envs=envs, Path=Path, safe_open=opener)
-        self.assertEqual(size(".", 1, torch.bfloat16, False, 8, 4), 4)
-        self.assertEqual(size(".", 1, torch.bfloat16, True, 8, 4), 1)
-        self.assertEqual(size(".", 1, torch.bfloat16, False, 9, 4), 1)
-        header.get_dtype.return_value = "I8"
-        self.assertEqual(size(".", 1, torch.bfloat16, False, 8, 4), 1)
+            get_tp_group=lambda: group, default_weight_loader=torch.Tensor.copy_,
+            envs=envs, Path=Path, safe_open=safe_open)
+        with TemporaryDirectory() as root, patch.object(torch.distributed, "all_reduce") as vote:
+            save_file({"layers.1.engram.wkv.weight": torch.zeros((8, 4), dtype=torch.bfloat16),
+                       "layers.14.engram.wkv.weight": torch.zeros((8, 4), dtype=torch.int8)},
+                      str(Path(root) / "engram_extra.safetensors"))
+            self.assertEqual(size(root, 1, torch.bfloat16, True, 8, 4), 4)
+            self.assertIs(vote.call_args.kwargs["group"], group.cpu_group)
+            self.assertEqual(vote.call_args.kwargs["op"], torch.distributed.ReduceOp.MIN)
+            self.assertEqual(size(root, 1, torch.bfloat16, False, 8, 4), 1)
+            self.assertEqual(size(root, 1, torch.bfloat16, True, 9, 4), 1)
+            self.assertEqual(size(root, 14, torch.bfloat16, True, 8, 4), 1)
+            self.assertEqual(size(root, 1, torch.bfloat16, True, 8, 3), 1)
+            self.assertEqual(size(".", 1, torch.bfloat16, True, 8, 4), 1)
+            self.assertEqual(vote.call_count, 6)
+            # Another TP rank could not read the file. No rank may use a shard.
+            vote.side_effect = lambda local, **kw: local.zero_()
+            self.assertEqual(size(root, 1, torch.bfloat16, True, 8, 4), 1)
         w = torch.arange(32, dtype=torch.bfloat16).reshape(8, 4)
         pieces = []
         for i in range(4):
@@ -121,11 +131,11 @@ class TestPerformanceOps(TestCase):
 
     def test_qnorm_guard(self):
         from contextlib import nullcontext
-        from unittest.mock import patch
         forward, = functions("attention/dsa_v41.py", "_multistream_qkv",
                              dsv4_dsa_overlap_stream=Mock(), npu_stream_switch=lambda _: nullcontext())
         x = torch.ones((2, 4), dtype=torch.bfloat16)
         w = Mock(_has_communication=False, _is_w8a8_dynamic=True)
+        w._quant_method = SimpleNamespace(act_quant_type=torch.int8)
         w.quantize.return_value = (x, None)
         w.matmul.return_value = x
         impl = SimpleNamespace(cv_wq_a=w, cv_wkv=w, cv_wq_b=w, eps=1e-6)
@@ -135,6 +145,8 @@ class TestPerformanceOps(TestCase):
         attn.kv_norm.return_value = x
         attn.q_norm.return_value = x
         attn.q_norm.weight = x[0]
+        attn.q_norm.bias = None
+        attn.q_norm.variance_epsilon = 1e-20
         builder = Mock(_qnorm_fuse=True, _qnorm_reported=False)
         fused = Mock(return_value=(x, None))
         with patch.object(torch, "npu", Mock(), create=True), patch.object(
@@ -148,5 +160,18 @@ class TestPerformanceOps(TestCase):
             forward(builder, attn, x, None, None, None)
             fused.assert_not_called()
             w._has_communication = False
+            w._quant_method.act_quant_type = torch.float16
             forward(builder, attn, x, None, None, None)
-            fused.assert_called_once()
+            w._quant_method.act_quant_type = torch.int8
+            attn.q_norm.bias = x[0]
+            attn.q_norm.bias_loaded = True
+            forward(builder, attn, x, None, None, None)
+            fused.assert_not_called()
+            attn.q_norm.bias_loaded = False
+            forward(builder, attn, x, None, None, None)
+            fused.assert_called_once_with(x, attn.q_norm.weight, epsilon=1e-20)
+            builder.role.is_index_source = True
+            attn.indexer.fused_prologue_qw = object()
+            _, qr = forward(builder, attn, x, None, None, None)
+            self.assertIs(qr[0], x)
+            self.assertEqual(fused.call_count, 2)

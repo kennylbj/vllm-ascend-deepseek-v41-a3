@@ -362,7 +362,7 @@ if [ -n "${DSV41_EXTRA_SERVE_ARGS// /}" ]; then
 fi
 
 if [ "${ROUTER_RESTART:-0}" != "1" ]; then
-  bash "$SELF_DIR/apply_patches.sh" verify || {
+  bash "$SELF_DIR/apply_patches.sh" --deployment verify || {
     echo "[serve] 补丁校验失败，请检查补丁记录，更新序列后需重建容器" >&2
     exit 1
   }

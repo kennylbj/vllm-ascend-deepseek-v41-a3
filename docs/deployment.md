@@ -125,8 +125,8 @@ ls /cache/dsv41-v034rc1-rootfs/vllm-workspace/      # vllm / vllm-ascend
 ```bash
 bash scripts/apply_patches.sh status
 bash scripts/apply_patches.sh check
-bash scripts/apply_patches.sh apply
-bash scripts/apply_patches.sh verify
+bash scripts/apply_patches.sh --deployment apply
+bash scripts/apply_patches.sh --deployment verify
 ```
 
 `apply` 会预演并安装 vllm-ascend 与 vLLM 两套补丁。安装记录和源码相符时可重复执行。
@@ -276,7 +276,7 @@ bash scripts/watchdog.sh status
 | 进程在但 `/health` 异常 | 宽限 180 s（加载/抖动），仍异常则重启 |
 | 进程消失 | 立即清理残留并重启 |
 | serve 进程在启动阶段退出 | 默认 120 s 内快速判定失败，冷却后重试 |
-| 重启后 3600 s 仍未就绪 | 冷却 120 s 后重试，不放弃 |
+| 重启后仍未就绪，静态编译默认等待 7200 s，关闭时默认 3600 s | 开启静态编译时取 `DSV41_STARTUP_TIMEOUT` 和 `DSV41_STATIC_STARTUP_TIMEOUT` 的较大值。超时后冷却 120 s 再试 |
 
 日志：`logs/watchdog.log`（10 MB 轮转，保留 5 份）。
 PID：`<DSV41_PID_DIR>/dsv41_watchdog.pid`、`<DSV41_PID_DIR>/dsv41_serve.pid`

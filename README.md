@@ -168,7 +168,7 @@ modelscope download --model x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend \
 cp -n config/dsv41.docker.env.example config/dsv41.local.env
 $EDITOR config/dsv41.local.env
 bash scripts/container.sh up
-bash scripts/apply_patches.sh verify
+bash scripts/apply_patches.sh --deployment verify
 bash scripts/doctor.sh --probe
 bash scripts/serve.sh
 STATUS=1 bash scripts/serve.sh

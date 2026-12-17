@@ -21,6 +21,10 @@ class LaunchTest(unittest.TestCase):
         self.home = home = Path(tmp.name).resolve()
         (home / "bin").mkdir()
         (home / "config.json").write_text("{}")
+        for name in ("vllm", "vllm-ascend"):
+            marker = home / "vllm-workspace" / name / ".patches-applied.d"
+            marker.mkdir(parents=True)
+            (marker / "manifest.json").write_text("{}")
         for name in ("python3.12", "python3"):
             stub = home / "bin" / name
             stub.write_text("""#!/bin/bash
@@ -37,7 +41,7 @@ fi
 exec """ + shlex.quote(sys.executable) + ' "$@"\n')
             stub.chmod(0o755)
         self.env = clean_env(
-            DSV41_MODEL=str(home), DSV41_RESULTS=str(home), DSV41_PID_DIR=str(home),
+            DSV41_ROOTFS=str(home), DSV41_MODEL=str(home), DSV41_RESULTS=str(home), DSV41_PID_DIR=str(home),
             DSV41_STATE_DIR=str(home), DSV41_CANN_HOME=str(home), DSV41_API_KEY="secret",
             DSV41_ALLOW_MULTI="1", DSV41_RUNTIME="native", DSV41_PYTHONHOME=str(home),
             DSV41_KV_OFFLOAD="0", DSV41_TEST_PATCHED="1", DSV41_LB_MODE="internal")
@@ -63,6 +67,9 @@ exec """ + shlex.quote(sys.executable) + ' "$@"\n')
         self.assertEqual((workers, static, set(gates.values())), ("4", True, {"1"}))
         self.assertEqual(self.launch(DSV41_PERF_PROFILE="optimized")[0], cwd)
         self.assertNotEqual(self.launch(DSV41_TP="2")[0], cwd)
+        manifest = self.home / "vllm-workspace/vllm-ascend/.patches-applied.d/manifest.json"
+        manifest.write_text('{"series":["changed"]}')
+        self.assertNotEqual(self.launch()[0], cwd)
         _, workers, static, gates = self.launch(DSV41_PERF_PROFILE="baseline",
                                               DSV41_STATIC_KERNEL="1", DSV41_RENDERER_NUM_WORKERS="8")
         self.assertEqual((workers, static, set(gates.values())), ("1", False, {"0"}))

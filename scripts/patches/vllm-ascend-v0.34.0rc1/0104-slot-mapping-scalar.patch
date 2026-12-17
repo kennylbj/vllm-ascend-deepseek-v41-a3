@@ -9,7 +9,7 @@ diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
          self._reported_slots = False
          if envs.v41_a3_enabled("TRITON_SLOT_MAPPING"):
              from vllm.triton_utils import HAS_TRITON
-@@ -1246,12 +1247,13 @@
+@@ -1254,12 +1255,13 @@
                      prepared_slots, prepared_flat_slots = self._packed_slots(
                          active_slots, req.positions, common.query_start_loc,
                          req.num_input_tokens, req.num_actual_reqs, req.num_actual_tokens,
@@ -53,7 +53,7 @@ diff --git a/vllm_ascend/ops/triton/packed_cache_slot_mapping.py b/vllm_ascend/o
      # slot IDs from an earlier replay.  Never let those rows write any packed cache
      # plane, including the uncompressed SWA/C1 planes.
      valid = mask & (tokens < valid_end) & (slots >= 0)
- 
+
      if COMPRESS_RATIO == 2:
 -        valid &= ((slots + 1) % 2) == 0
 +        if FAST:
@@ -73,7 +73,7 @@ diff --git a/vllm_ascend/ops/triton/packed_cache_slot_mapping.py b/vllm_ascend/o
 +            physical = slots // 2
      else:
          physical = slots
- 
+
      safe_physical = tl.maximum(physical, 0)
      flat_slots = tl.where(valid, physical, -1)
 -    pages = tl.where(valid, safe_physical // PAGE_SIZE, -1)

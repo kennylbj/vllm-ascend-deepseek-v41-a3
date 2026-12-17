@@ -140,6 +140,10 @@ elif args[0] == "rm":
 
     def test_serving_requires_patch_and_preserves_cann_path(self):
         self.assert_ok(self.container())
+        for name in ("vllm", "vllm-ascend"):
+            marker = self.base / "vllm-workspace" / name / ".patches-applied.d"
+            marker.mkdir(parents=True)
+            (marker / "manifest.json").write_text("{}")
         cann = self.base / "cann"
         cann.mkdir()
         self.stub("python3.12", f"""#!/bin/bash
@@ -174,14 +178,14 @@ exec {shlex.quote(sys.executable)} "$@"
             dist.mkdir()
             (dist / "METADATA").write_text(f"Name: {package}\nVersion: 1.3.0\n")
         env = dict(self.env, DSV41_IN_CONTAINER="1", DSV41_ALLOW_MULTI="1",
-                   DSV41_ROOTFS="/", DSV41_PYTHONHOME=str(self.base), DSV41_CANN_HOME=str(cann))
+                   DSV41_ROOTFS=str(self.base), DSV41_PYTHONHOME=str(self.base), DSV41_CANN_HOME=str(cann))
         command = ["bash", str(ROOT / "scripts/serve.sh")]
         result = run(command, env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("补丁校验失败", result.stderr)
         self.assertFalse((self.base / "serve.args").exists())
         self.assertEqual((self.base / "verify.args").read_text().splitlines()[1:],
-                         ["--rootfs", "/", "verify"])
+                         ["--rootfs", str(self.base), "verify"])
 
         (self.base / "patched").write_text("")
         self.assert_ok(run(command, env))

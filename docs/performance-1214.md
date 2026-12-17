@@ -14,7 +14,7 @@ bash scripts/container.sh print-cmd
 bash scripts/watchdog.sh stop
 STOP=1 bash scripts/serve.sh
 bash scripts/container.sh recreate
-bash scripts/apply_patches.sh verify
+bash scripts/apply_patches.sh --deployment verify
 bash scripts/doctor.sh --probe
 ```
 
@@ -41,10 +41,12 @@ bash scripts/doctor.sh
 | `DSV41_TRITON_SLOT_MAPPING` | 1 | 合并平面地址和二维坐标生成。缺少 positions、设备或布局不兼容时沿用原路径 |
 | `DSV41_SLOT_MAPPING_SCALAR` | 1 | 依赖上一项。仅在槽位范围安全时使用 INT32，二次幂页可用移位和掩码 |
 | `DSV41_ROPE_INDEX_SELECT` | 1 | 仅一维缓存查询走 index_select，主模型和各草稿步写入独立缓冲区 |
-| `DSV41_QNORM_QUANT_FUSION` | 1 | 仅多流 DSA、BF16 输入、无额外通信的 W8A8 动态投影且算子可用时融合。需浮点 Q 的索引层沿用原路径 |
-| `DSV41_ENGRAM_WKV_TP` | 1 | 仅同一 TP 组输入行一致、未启用序列并行、BF16 权重形状匹配且输出维可整分时分片。投影后 all-gather，实测净显存和通信开销 |
+| `DSV41_QNORM_QUANT_FUSION` | 1 | 要求 A3 算子可用、多流 DSA、二维 BF16 输入及匹配的归一化权重、动态 INT8 投影，无额外通信或已加载的归一化偏置。需浮点 Q 的索引层沿用原路径 |
+| `DSV41_ENGRAM_WKV_TP` | 1 | 仅同一 TP 组输入行一致、未启用序列或上下文并行、BF16 权重形状匹配且输出维可整分时分片。每层初始化时在 TP 组内核对，任一 rank 不满足条件则全组回退。投影后 all-gather，实测净显存和通信开销 |
 
-容器将 `$DSV41_STATE_DIR/static-kernel` 同路径挂载。静态编译进程在其中按实例、镜像、模型路径和配置、补丁内容、并行度、图桶等计算的子目录运行。原有 `/root/.cache` 挂载保留。部署路径请使用绝对路径。切换路径或图桶可能引起冷编译。保留有用的缓存，确认无进程使用后再清理旧目录。
+1214 文件中的 `q_norm.weight` 为 FP32，是否融合取决于加载后的权重类型。融合会省略原路径的中间 BF16 舍入，可能影响临界 token 的排序。遇到正文、长文检索或工具调用异常时，用同一输入单独设置 `DSV41_QNORM_QUANT_FUSION=0` 复测。Engram 的两组 BF16 投影形状均为 `[25600, 6144]`，与注意力层的量化 WKV 分开检查。
+
+容器将 `$DSV41_STATE_DIR/static-kernel` 同路径挂载。静态编译进程在其中按实例、镜像、模型路径和配置、两套已校验安装记录、并行度、图桶等计算的子目录运行。原有 `/root/.cache` 挂载保留。部署路径请使用绝对路径。切换路径或图桶可能引起冷编译。保留有用的缓存，确认无进程使用后再清理旧目录。
 
 `doctor.sh` 分开显示本次请求配置和最近一次 `serve_*.log` 的运行证据。查看 `[v41-perf]` 中的 `active`、`enabled` 和 `fallback`。同一模型可在不同层同时出现融合与回退。`requested` 只表示请求值。图捕获、回放、静态缓存命中和更新均以运行日志为准，未出现日志时不能推断命中。若设置了 `VLLM_DISABLE_COMPILE_CACHE=1`，请在验证缓存复用前取消该覆盖。
 

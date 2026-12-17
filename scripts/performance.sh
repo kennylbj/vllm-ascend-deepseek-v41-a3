@@ -46,10 +46,12 @@ dsv41_configure_performance() {
 # Use a per-configuration directory, independent of the shared /root/.cache.
 dsv41_static_workdir() {
   local key
-  key=$("$PY" - "$SELF_DIR/patches" "$DSV41_MODEL" "$DSV41_INSTANCE_ID" \
+  key=$("$PY" - "$DSV41_ROOTFS/vllm-workspace" "$DSV41_MODEL" "$DSV41_INSTANCE_ID" \
     "$DSV41_IMAGE" "${DSV41_IMAGE_ID:-$DSV41_ROOTFS}" "$CANN" "$DSV41_PERF_SUMMARY" \
     "$DSV41_TP" "$DSV41_DP" "$DSV41_ENABLE_EXPERT_PARALLEL" "$DSV41_BLOCK_SIZE" \
     "$DSV41_MAX_NUM_SEQS" "$DSV41_MAX_MODEL_LEN" "$DSV41_MAX_NUM_BATCHED_TOKENS" \
+    "$DSV41_ENABLE_PREFIX_CACHING" "$DSV41_PREFIX_CACHE_RETENTION_INTERVAL" \
+    "$DSV41_HCCL_OP_EXPANSION_MODE" "$DSV41_HCCL_BUFFSIZE" "$DSV41_LB_MODE" \
     "$COMP_JSON" "$SPEC_JSON" "$ADDITIONAL_JSON" "$DSV41_KV_OFFLOAD" "$DSV41_EXTRA_SERVE_ARGS" <<'PY'
 import hashlib
 import sys
@@ -58,8 +60,11 @@ from pathlib import Path
 h = hashlib.sha256()
 for arg in sys.argv[2:]:
     h.update(arg.encode() + b"\0")
-for path in sorted(Path(sys.argv[1]).glob("*/*.patch")) + [Path(sys.argv[2]) / "config.json"]:
-    h.update(path.read_bytes())
+# Both installation manifests have just been verified. They include the
+# ordered patch digests, source revision and hashes of deployed files.
+for name in ("vllm", "vllm-ascend"):
+    h.update((Path(sys.argv[1]) / name / ".patches-applied.d/manifest.json").read_bytes())
+h.update((Path(sys.argv[2]) / "config.json").read_bytes())
 print(h.hexdigest()[:24])
 PY
   ) || return 1

@@ -4,7 +4,7 @@ diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
 @@ -29,6 +29,9 @@
  )
  from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
- 
+
 +from vllm.logger import init_logger
 +
 +from vllm_ascend import envs
@@ -13,14 +13,14 @@ diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
      AscendDSABackend,
 @@ -291,6 +294,9 @@
      quantize_done: Any = None
- 
- 
+
+
 +_perf_logger = init_logger(__name__)
 +
 +
  def compressed_slot_mapping(slot_mapping: torch.Tensor, ratio: int) -> torch.Tensor:
      """Convert original-token physical slots to completed compressed slots.
- 
+
 @@ -911,6 +917,13 @@
          text_config = vllm_config.model_config.hf_text_config
          window_size = int(_config_value(text_config, "sliding_window", 0))
@@ -46,7 +46,7 @@ diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
 +        if name not in self._index_values:
 +            self._index_values[name] = int(_config_value(self.vllm_config.model_config.hf_text_config, name))
 +        return self._index_values[name]
- 
+
      def _build_batch_metadata(self, common, num_reqs, num_actual_reqs, num_input_tokens):
          self._seq_lens[:num_reqs].copy_(common.seq_lens[:num_reqs])
 @@ -1454,27 +1474,29 @@
@@ -105,14 +105,14 @@ diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
          metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
          if (
 @@ -1763,7 +1785,7 @@
- 
+
      def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
          text_config = self.vllm_config.model_config.hf_text_config
 -        index_topk = int(_config_value(text_config, "index_topk"))
 +        index_topk = self._index_value("index_topk")
          if self._supports_device_ops and req.cache_kind == "index_k":
              residual = req.cmp_residual
- 
+
 @@ -1794,9 +1816,9 @@
                          batch_size=req.num_reqs,
                          max_seqlen_q=-1,
@@ -126,7 +126,7 @@ diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
                          mask_mode=3,
                          cmp_ratio=req.compress_ratio,
 @@ -1810,9 +1832,9 @@
- 
+
                  def build_qli_metadata() -> None:
                      value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
 -                        int(_config_value(text_config, "index_n_heads")),

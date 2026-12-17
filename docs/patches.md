@@ -26,7 +26,7 @@ scripts/patches/vllm-62d4bc3/
 调度器调用处没有捕获。补丁让错误应答和解码失败都返回零命中,并补发送超时,
 把关闭时对服务线程的 `join` 限制在 5 秒内。接收超时、失败后重建客户端和服务端轮询上游已有。
 
-`serve.sh` 每次启动引擎前执行 `apply_patches.sh verify`,校验不过拒绝启动。
+`serve.sh` 每次启动引擎前执行 `apply_patches.sh --deployment verify`,校验不过拒绝启动。
 
 ### 0002 · 查询指标(vllm-ascend,可选)
 
@@ -77,7 +77,7 @@ bash scripts/apply_patches.sh revert --force
 ```
 
 - 默认管理 `$DSV41_ROOTFS/vllm-workspace/` 下的 `vllm-ascend` 与 `vllm`;用 `SRC` 和 `PATCH_DIR`
-  调试单组件。
+  调试单组件。正式启动、自检、容器安装及 `make verify` 使用 `--deployment`，忽略上述调试变量和 `DSV41_PATCH_SRC`、`DSV41_PATCH_DIR`，始终检查两个部署组件。
 - 每棵源码树的 `.patches-applied.d/manifest.json` 记录基线、有序补丁 SHA-256 和安装结果。
 - 序列变更、源码漂移或 Git 基线变化会使 `verify` 失败。Git 基线一致时可用旧记录回滚后重装,
   否则重建容器。无 Git 的解包树用 `patch -p1` 安装,回滚靠重新解包。

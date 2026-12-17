@@ -108,6 +108,8 @@ class ContainerArgsTest(unittest.TestCase):
         self.assertEqual(sum(1 for a in args if a == "%s/logs:%s/logs" % (self.base, self.base)), 1)
         self.assertTrue([a for a in args if a.split(":")[0] == a.split(":")[-1]
                          and os.path.realpath(a.split(":")[0]) == str(ROOT)])
+        static = self.base / "state/static-kernel"
+        self.assertIn(f"{static}:{static}", args)
         self.assertIn("%s/state/cache:/root/.cache" % self.base, args)
         self.assertIn("%s/state/ascend:/root/ascend" % self.base, args)
 

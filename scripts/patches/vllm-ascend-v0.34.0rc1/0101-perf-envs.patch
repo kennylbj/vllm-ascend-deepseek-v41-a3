@@ -2,8 +2,8 @@ diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
 --- a/vllm_ascend/envs.py
 +++ b/vllm_ascend/envs.py
 @@ -49,6 +49,12 @@
- 
- 
+
+
  env_variables: dict[str, Callable[[], Any]] = {
 +    "VLLM_ASCEND_V41_DSA_METADATA_OPT": lambda: _bool_env("VLLM_ASCEND_V41_DSA_METADATA_OPT", False),
 +    "VLLM_ASCEND_V41_TRITON_SLOT_MAPPING": lambda: _bool_env("VLLM_ASCEND_V41_TRITON_SLOT_MAPPING", False),
@@ -16,8 +16,8 @@ diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
      # means all number of CPU cores will be used.
 @@ -95,6 +101,16 @@
  # end-env-vars-definition
- 
- 
+
+
 +def v41_a3_enabled(name: str) -> bool:
 +    """Resolve deployment switches at initialization, never on a replay."""
 +    if not env_variables["VLLM_ASCEND_V41_" + name]():

@@ -9,8 +9,8 @@ diff --git a/vllm_ascend/ops/rope_dsv4.py b/vllm_ascend/ops/rope_dsv4.py
 +from vllm_ascend import envs
 +
 +_perf_logger = init_logger(__name__)
- 
- 
+
+
  class RopeGlobalState:
 @@ -16,6 +20,8 @@
          self.runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
@@ -19,10 +19,10 @@ diff --git a/vllm_ascend/ops/rope_dsv4.py b/vllm_ascend/ops/rope_dsv4.py
 +        self.use_index_select = None
 +        self.reported_select = False
          self.registry_summary: dict[str, set] = {}
- 
- 
+
+
 @@ -154,6 +160,19 @@
- 
+
                  buf_cos, buf_sin = group_buffers
                  num_tokens = pos_tensor.size(0)
 +                if _ROPE_STATE.use_index_select is None:
@@ -38,6 +38,6 @@ diff --git a/vllm_ascend/ops/rope_dsv4.py b/vllm_ascend/ops/rope_dsv4.py
 +                        _perf_logger.info_once("[v41-perf] RoPE index_select active")
 +                        _ROPE_STATE.reported_select = True
 +                    continue
- 
+
                  # This is semantically equivalent to the previous
                  # `full_rope_cos[pos_tensor] / full_rope_sin[pos_tensor]`
