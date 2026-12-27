@@ -1,5 +1,9 @@
 # 架构与运行时
 
+## v0.35.0rc1 的独立 KV 池
+
+同机 MetaService 和 LocalService 分别使用独立容器。前者只处理元数据，后者在设备 0 初始化并提供整机 DRAM。16 个 worker 使用零容量配置。启动顺序为 MetaService → LocalService → workers，退出顺序相反。重建池后禁止复用旧 worker。
+
 ## 1. 总体拓扑
 
 生产默认使用 external LB + prefix router（`DSV41_LB_MODE=external`）：
@@ -31,11 +35,11 @@ rootfs、补丁和启动参数，只改变 DP 的端口布局。
 
 | 内容 | 位置（rootfs 内） |
 |---|---|
-| CANN 9.3.0 | `/usr/local/Ascend/cann-9.3.0.P257` |
+| CANN 9.3.0 | `/usr/local/Ascend/cann-9.3.0.P253` |
 | NPU driver 用户态库 | `/usr/local/Ascend/driver/lib64` |
 | Python 3.12.13 | `/usr/local/python3.12.13` |
-| vLLM 0.34.0 源码 + 预编译 rust/C 扩展 | `/vllm-workspace/vllm` |
-| vLLM Ascend 0.34.0rc1 源码 + `.so` | `/vllm-workspace/vllm-ascend` |
+| vLLM 0.35.0 源码 + 预编译 rust/C 扩展 | `/vllm-workspace/vllm` |
+| vLLM Ascend 0.35.0rc1 源码 + `.so` | `/vllm-workspace/vllm-ascend` |
 
 本方案默认不用容器运行时（`DSV41_RUNTIME=native`）。离线 / 旧 glibc 宿主改用
 `DSV41_RUNTIME=docker`：镜像里的二进制在宿主 glibc 2.28 上无法运行，所以服务跑在
@@ -131,7 +135,7 @@ decode，8192 同时多留约 3 GiB/die 给 KV（见 `docs/performance.md` 第 7
 | 阶段 | 典型耗时 | 日志标志 |
 |---|---|---|
 | Python / CANN 初始化 | 数秒 | `Available plugins for group vllm.platform_plugins` |
-| 权重加载（142 shard） | ≈4–5 min | `Loading safetensors checkpoint shards` |
+| 权重加载（旧版实测） | ≈4–5 min | `Loading safetensors checkpoint shards` |
 | 引擎初始化（KV cache / warmup） | ≈70 s | `init engine (profile, create kv cache, warmup model) took ...` |
 | ACL graph 捕获 | 数十秒 | `ACL graph replay is active for the V2 target model` |
 | HTTP 就绪 | — | `Application startup complete.` + `/health` 200 |

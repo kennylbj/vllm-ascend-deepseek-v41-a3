@@ -1,5 +1,9 @@
 # API 与客户端接入
 
+## v0.35.0rc1 提示词兼容性
+
+`/tokenize` 与 chat 请求共享顶层 `reasoning_effort`、`documents`、`response_format`。整数预算 1–100 放在 `chat_template_kwargs.reasoning_effort` 内。low、high、xhigh、max 对应 25、50、75、100，默认 high。原生 tokenizer 将正文中的控制标记编码为普通文本，工具参数和真实图片需分别验证。空 developer 消息可配合顶层 tools 使用。
+
 服务提供 OpenAI 兼容接口。external 模式（生产默认）下客户端统一访问
 `prefix_router.py`：`0.0.0.0:8021`；router 后面默认是四个独立 rank
 （`:8022`–`:8025`）。internal 模式下只有一个 ApiServer，同样监听 8021。

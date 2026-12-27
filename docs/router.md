@@ -98,9 +98,9 @@ digest_i = BLAKE2b(digest_{i-1} || tokens[i*128:(i+1)*128])
 
 1. 调一次 `/tokenize` 得到 prompt token（在健康 rank 间轮询，避免所有 tokenize
    压在 rank0 的 API server 上；按 messages/prompt 缓存，避免重复 tokenize）。
-   chat 请求的 `reasoning_effort` 会放进 `chat_template_kwargs` 传给 `/tokenize`
-   （写法与 vLLM chat 接口一致；`/tokenize` 本身没有这个字段，而 effort 写在 prompt
-   最前面，漏传会让整条前缀对不上）；
+   v0.35 的 `/tokenize` 接受顶层 `reasoning_effort`、`documents`、`response_format`。
+   保留用户的 `chat_template_kwargs` 和 schema 键顺序。带盐、额外键和图像的请求跳过
+   前缀亲和性，仍按原请求转发。忽略远端、部分块及带额外键的存储事件，rank 失联时清空本地索引。
 2. 计算 prompt 的前缀 digest 链；
 3. 对每个 rank 按下面的混合缓存规则求最长可复用长度；
 4. 按 3.2 的策略在各 rank 之间打分选择。

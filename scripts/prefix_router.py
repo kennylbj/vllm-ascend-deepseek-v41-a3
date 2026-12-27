@@ -539,10 +539,13 @@ class Router:
         if kind != "BlockStored":
             return
 
+        if (event.get("lora_name") or event.get("lora_id") is not None
+                or any(event.get("extra_keys") or ())):
+            return
         hashes = event.get("block_hashes") or []
         tokens = event.get("token_ids") or []
         block_size = int(event.get("block_size") or self.block_size)
-        if block_size != self.block_size:
+        if block_size != self.block_size or len(tokens) % block_size:
             return  # e.g. a partial-block entry: it cannot match whole prompt blocks
         rank.register_group(group, window_blocks(event.get("kv_cache_spec_sliding_window"),
                                                  block_size))
@@ -580,11 +583,15 @@ class Router:
 
     async def _check_health(self, rank: Rank) -> None:
         assert self.session is not None
+        was_healthy = rank.healthy
         try:
             async with self.session.get(rank.url + "/health", timeout=aiohttp.ClientTimeout(total=5)) as resp:
                 rank.healthy = resp.status == 200
         except Exception:  # noqa: BLE001
             rank.healthy = False
+        if was_healthy and not rank.healthy:
+            rank.reset()
+            rank.load_ts = 0.0
 
     async def _load_loop(self) -> None:
         while True:
@@ -622,24 +629,28 @@ class Router:
 
     # ---- tokenization / routing -----------------------------------------
     def _tokenize_payload(self, body: dict[str, Any]) -> dict[str, Any] | None:
+        # Token IDs alone do not identify salted, LoRA or multimodal KV.
+        if any(body.get(k) is not None for k in (
+                "cache_salt", "prompt_embeds", "extra_keys", "lora_request",
+                "mm_processor_kwargs", "media_io_kwargs", "multi_modal_data")):
+            return None
+        for msg in body.get("messages") or ():
+            if not isinstance(msg, dict):
+                return None
+            content = msg.get("content")
+            if isinstance(content, list) and any(
+                    not isinstance(part, dict) or part.get("type") != "text" for part in content):
+                return None
         payload: dict[str, Any] = {}
         if body.get("model"):
             payload["model"] = body["model"]
         if "messages" in body:
             payload["messages"] = body["messages"]
             for key in ("tools", "chat_template", "chat_template_kwargs",
-                        "continue_final_message", "add_generation_prompt"):
+                        "continue_final_message", "add_generation_prompt",
+                        "reasoning_effort", "response_format", "documents", "add_special_tokens"):
                 if key in body:
                     payload[key] = body[key]
-            # /tokenize has no reasoning_effort field, yet the effort changes the
-            # start of the prompt. Pass it the way vLLM's chat request does.
-            effort = body.get("reasoning_effort")
-            kwargs = body.get("chat_template_kwargs") or {}
-            if effort not in (None, "auto") and isinstance(kwargs, dict):
-                kwargs = dict(kwargs)
-                kwargs.setdefault("enable_thinking", effort != "none")
-                kwargs["reasoning_effort"] = effort
-                payload["chat_template_kwargs"] = kwargs
         elif "prompt" in body:
             payload["prompt"] = body["prompt"]
             if "add_special_tokens" in body:
@@ -650,7 +661,7 @@ class Router:
 
     @staticmethod
     def _body_key(payload: dict[str, Any]) -> bytes:
-        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False,
+        canonical = json.dumps(payload, sort_keys=False, ensure_ascii=False,
                                separators=(",", ":")).encode()
         return hashlib.blake2b(canonical, digest_size=16).digest()
 

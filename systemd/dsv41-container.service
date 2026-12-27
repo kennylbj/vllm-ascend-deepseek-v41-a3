@@ -1,5 +1,5 @@
 [Unit]
-Description=DeepSeek-V4.1-Flash-1017 w8a8 (vLLM Ascend A3, container runtime + watchdog)
+Description=DeepSeek-V4.1-Flash-1214 x0ken0 W4A8 (vLLM Ascend A3, container runtime + watchdog)
 Documentation=file:///opt/vllm-ascend-deepseek-v41-a3/docs/offline-deployment.md
 # No network-online.target: this unit is meant for air-gapped nodes.
 After=docker.service
@@ -21,7 +21,7 @@ RuntimeDirectoryMode=0755
 ExecStartPre=/bin/bash /opt/vllm-ascend-deepseek-v41-a3/scripts/container.sh up
 ExecStart=/bin/bash /opt/vllm-ascend-deepseek-v41-a3/scripts/watchdog.sh start
 ExecStop=/bin/bash /opt/vllm-ascend-deepseek-v41-a3/scripts/watchdog.sh stop
-TimeoutStartSec=300
+TimeoutStartSec=1200
 TimeoutStopSec=60
 
 [Install]

@@ -1,8 +1,7 @@
 diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/lookup_key.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/lookup_key.py
-index 02036ff..8235dbf 100644
 --- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/lookup_key.py
 +++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/lookup_key.py
-@@ -70,6 +70,7 @@ class LookupKeyClient:
+@@ -97,6 +97,7 @@
              zmq.REQ,  # type: ignore[attr-defined]
              bind=False,
          )
@@ -10,7 +9,7 @@ index 02036ff..8235dbf 100644
          self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
          self._closed = False
  
-@@ -103,7 +104,16 @@ class LookupKeyClient:
+@@ -132,7 +133,16 @@
              self.close()
              return StoreLookupResult(0)
  
@@ -28,7 +27,7 @@ index 02036ff..8235dbf 100644
          return StoreLookupResult(hit_length, boundaries)
  
      def reset(self) -> bool:
-@@ -216,4 +226,10 @@ class LookupKeyServer:
+@@ -275,4 +285,10 @@
              return
          self._closed = True
          self.running = False

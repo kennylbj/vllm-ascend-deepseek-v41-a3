@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Atlas A3 v0.35.0rc1
+
+- Pin the ARM64 image, P253 runtime and both source revisions. Keep the deployed x0ken0 1214 W4A8 checkpoint, verify the assembled release and separate the compilation cache.
+- Replace embedded worker DRAM with one supervised standalone provider. Review the node total, HDK, HCCS, LingQu and host capacity before enabling it.
+- Rebase lookup fault handling and metrics. Preserve effort budgets and tools-only developer turns, protect caller context, use native literal token handling and format the expert map on CPU.
+- Align router tokenization and update streaming, DSpark metrics and acceptance probes. See [cutover and rollback](docs/upgrade-v0.35.0rc1-plan.md).
+
+## Previous v0.34.0rc1 baseline
+
 Upgrade to **vLLM Ascend v0.34.0rc1** (`f76408ca5`) with vLLM v0.34.0 (`62d4bc3`),
 CANN 9.3.0. Checked offline only; not yet run on an NPU. Cutover steps:
 `docs/upgrade-v0.34.0rc1-optimized.md`.

@@ -4,6 +4,7 @@ ROOT  := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 .PHONY: help doctor setup patches verify serve status stop kill watchdog-start watchdog-stop watchdog-status router-restart smoke bench bench8 analyze test lint clean container-up container-down container-status container-shell container-recreate container-cmd probe
 
 help:
+	@echo "  make image-test | checkpoint | hccl | serving-test | acceptance (see docs/offline-deployment.md)"
 	@echo "vllm-ascend-deepseek-v41-a3"
 	@echo
 	@echo "  --- DSV41_RUNTIME=docker（离线 / 旧 glibc 宿主，见 docs/offline-deployment.md）---"
@@ -92,13 +93,13 @@ router-restart:
 	ROUTER_RESTART=1 bash $(ROOT)/scripts/serve.sh
 
 smoke:
-	python3 $(ROOT)/tests/smoke_test.py
+	bash $(ROOT)/scripts/run_check.sh $@
 
 bench:
-	python3 $(ROOT)/scripts/bench_2k.py
+	bash $(ROOT)/scripts/run_check.sh $@
 
 bench8:
-	python3 $(ROOT)/scripts/bench_8k.py
+	bash $(ROOT)/scripts/run_check.sh $@
 
 analyze:
 	@test -n "$(LOG)" || { echo "usage: make analyze LOG=logs/serve_xxx.log [ARGS='--since 09:30']"; exit 2; }
@@ -109,7 +110,7 @@ test:
 
 lint:
 	@for f in $(ROOT)/scripts/*.sh $(ROOT)/examples/*.sh; do bash -n "$$f" || exit 1; done
-	@python3 -m py_compile $(ROOT)/scripts/*.py $(ROOT)/tests/*.py $(ROOT)/examples/*.py
+	@python3 -m py_compile $(ROOT)/scripts/*.py $(ROOT)/tests/*.py $(ROOT)/tests/ut/*.py $(ROOT)/examples/*.py
 	@# The air-gapped host only has Python 3.7: helper scripts must still parse there.
 	@python3 -c "import ast,glob,sys; [ast.parse(open(f,encoding='utf-8').read(), f, feature_version=(3,7)) for f in glob.glob('$(ROOT)/scripts/*.py')+glob.glob('$(ROOT)/tests/*.py')+glob.glob('$(ROOT)/examples/*.py')]; print('py3.7 syntax ok')"
 	@command -v shellcheck >/dev/null 2>&1 && shellcheck -S warning $(ROOT)/scripts/*.sh $(ROOT)/examples/*.sh || true
@@ -118,3 +119,10 @@ lint:
 clean:
 	rm -rf $(ROOT)/logs/*.log
 	find $(ROOT) -type d -name __pycache__ -prune -exec rm -rf {} +
+
+.PHONY: checkpoint hccl acceptance serving-test image-test
+checkpoint hccl acceptance serving-test:
+	bash $(ROOT)/scripts/run_check.sh $@
+
+image-test:
+	bash $(ROOT)/tests/ut/run_image.sh

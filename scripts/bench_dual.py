@@ -17,14 +17,13 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import os
 import asyncio
-import json
 import os
 import statistics
 import time
 
 import aiohttp
+from stream_metrics import one_request
 
 PARAGRAPH = (
     "Transformer架构的核心是自注意力机制。对于输入序列X，通过可学习的权重矩阵W_Q、W_K、W_V"
@@ -34,38 +33,6 @@ PARAGRAPH = (
     "每层包含注意力子层、残差连接、LayerNorm、前馈网络FFN。现代变体用RMSNorm替代LayerNorm，"
     "用SwiGLU替代ReLU。GPT系列只用Decoder，BERT只用Encoder。大语言模型都基于Transformer。"
 )
-
-
-async def one_request(session, url, payload):
-    started = time.perf_counter()
-    ttft = None
-    last = started
-    usage = 0
-    chunks = 0
-    async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=900)) as resp:
-        if resp.status != 200:
-            return {"error": f"HTTP {resp.status}: {(await resp.text())[:160]}"}
-        async for raw in resp.content:
-            line = raw.strip()
-            if not line or line == b"data: [DONE]" or not line.startswith(b"data: "):
-                continue
-            try:
-                chunk = json.loads(line[6:])
-            except json.JSONDecodeError:
-                continue
-            if chunk.get("usage"):
-                usage = chunk["usage"].get("completion_tokens", usage)
-            choices = chunk.get("choices") or []
-            if choices and choices[0].get("text"):
-                if ttft is None:
-                    ttft = time.perf_counter() - started
-                last = time.perf_counter()
-                chunks += 1
-    tokens = usage or chunks
-    decode = max(last - started - (ttft or 0.0), 1e-9)
-    return {"ttft": ttft or 0.0, "tokens": tokens,
-            "decode_tps": (tokens - 1) / decode if tokens > 1 else 0.0,
-            "total": last - started}
 
 
 async def run_level(base_url, model, prompts, max_tokens, concurrency, headers, repeats):
@@ -87,6 +54,7 @@ async def run_level(base_url, model, prompts, max_tokens, concurrency, headers, 
             started = time.perf_counter()
             results = await asyncio.gather(*[one_request(session, url, p) for p in payloads])
             wall = time.perf_counter() - started
+            print("cached prompt tokens", sum(r["cached"] for r in results))
             ok = [r for r in results if "error" not in r]
             if not ok:
                 raise RuntimeError(results[0]["error"])

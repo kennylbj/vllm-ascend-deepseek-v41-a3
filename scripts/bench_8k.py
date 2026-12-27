@@ -8,9 +8,9 @@ Single-stream throughput formula used by the reference run:
     tokens_per_step = 1 + acceptance_rate * num_speculative_tokens
     step_ms         = decode_time_ms / num_forward_passes
     stream_tok/s    = (1000 / step_ms) * tokens_per_step
-    aggregate       = stream_tok/s * concurrency
+    aggregate       = completed tokens / wall time
 
-Acceptance rate is read from /metrics after a warm-up request.
+Acceptance uses per-series deltas over each measured concurrency level.
 
 Usage:
     python3 scripts/bench_8k.py
@@ -22,13 +22,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import os
 import statistics
 import time
 import urllib.request
 
 import aiohttp
+from stream_metrics import counters, interval, one_request
 
 PARAGRAPH = (
     "Transformer架构的核心是自注意力机制。对于输入序列X，通过可学习的权重矩阵W_Q、W_K、W_V"
@@ -47,59 +47,15 @@ PARAGRAPH = (
 )
 
 
-def read_acceptance(base_url: str, headers: dict[str, str], spec_tokens: int) -> tuple[float, float]:
-    request = urllib.request.Request(
-        base_url.rstrip("/") + "/metrics",
-        headers=headers,
-    )
+def snapshot(base_url, headers):
+    request = urllib.request.Request(base_url.rstrip("/") + "/metrics", headers=headers)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        text = opener.open(request, timeout=10).read().decode()
-    except Exception:
-        return 0.0, 0.0
-    accepted = drafted = 0.0
-    for line in text.splitlines():
-        if line.startswith("#"):
-            continue
-        if "spec_decode_num_accepted_tokens_total" in line:
-            accepted += float(line.split()[-1])
-        elif "spec_decode_num_draft_tokens_total" in line:
-            drafted += float(line.split()[-1])
-    if drafted <= 0:
-        return 0.0, 0.0
-    rate = accepted / drafted
-    return rate, 1.0 + rate * spec_tokens
-
-
-async def one_request(session: aiohttp.ClientSession, url: str, payload: dict) -> tuple[float, float, int]:
-    started = time.perf_counter()
-    ttft = None
-    last_token_at = None
-    usage_tokens = 0
-    chunks = 0
-    async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=900)) as resp:
-        async for raw in resp.content:
-            line = raw.strip()
-            if not line or line == b"data: [DONE]":
-                continue
-            if not line.startswith(b"data: "):
-                continue
-            chunk = json.loads(line[6:])
-            if chunk.get("usage"):
-                usage_tokens = chunk["usage"].get("completion_tokens", usage_tokens)
-            choices = chunk.get("choices") or []
-            if choices and choices[0].get("text"):
-                if ttft is None:
-                    ttft = time.perf_counter() - started
-                last_token_at = time.perf_counter()
-                chunks += 1
-    tokens = usage_tokens or chunks
-    decode_time = (last_token_at - started - ttft) if (ttft and last_token_at) else 0.0
-    return ttft or 0.0, decode_time, tokens
+    with opener.open(request, timeout=10) as response:
+        return counters(response.read().decode())
 
 
 async def run_level(base_url: str, model: str, prompt: str, max_tokens: int, concurrency: int,
-                    headers: dict[str, str], tokens_per_step: float) -> None:
+                    headers: dict[str, str], spec_tokens: int) -> None:
     payload = {
         "model": model,
         "prompt": prompt,
@@ -110,23 +66,28 @@ async def run_level(base_url: str, model: str, prompt: str, max_tokens: int, con
     }
     url = base_url.rstrip("/") + "/v1/completions"
     connector = aiohttp.TCPConnector(limit=concurrency + 4)
+    before = snapshot(base_url, headers)
+    started = time.perf_counter()
     async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
-        results = await asyncio.gather(
-            *[one_request(session, url, payload) for _ in range(concurrency)],
-            return_exceptions=True,
-        )
-    ok = [r for r in results if not isinstance(r, Exception)]
-    if not ok:
-        print(f"  concurrency {concurrency}: all requests failed ({results[0]})")
-        return
-
-    decode = statistics.median(r[1] for r in ok if r[1] > 0)
-    tokens = statistics.median(r[2] for r in ok)
-    ttft = statistics.median(r[0] for r in ok)
+        ok = await asyncio.gather(*[one_request(session, url, payload) for _ in range(concurrency)])
+    elapsed = time.perf_counter() - started
+    # Engines publish speculative counters periodically.
+    for attempt in range(15):
+        try:
+            rate, tokens_per_step = interval(before, snapshot(base_url, headers), spec_tokens)
+            break
+        except ValueError as exc:
+            if attempt == 14 or "empty" not in str(exc):
+                raise
+            await asyncio.sleep(1)
+    print(f"  acceptance={rate:.1%} tokens/step={tokens_per_step:.2f} cached={sum(r['cached'] for r in ok)}")
+    decode = statistics.median(r["decode"] for r in ok)
+    tokens = statistics.median(r["tokens"] for r in ok)
+    ttft = statistics.median(r["ttft"] for r in ok)
     forward_passes = (tokens - 1) / tokens_per_step if tokens > 1 and tokens_per_step > 0 else 1
     step_ms = decode * 1000 / forward_passes if forward_passes > 0 else 0
     single = (1000 / step_ms) * tokens_per_step if step_ms > 0 else 0
-    aggregate = single * concurrency
+    aggregate = sum(r["tokens"] for r in ok) / elapsed
     print(f"  concurrency {concurrency:>3}: step {step_ms:7.1f} ms | "
           f"stream {single:7.1f} tok/s | aggregate {aggregate:8.1f} tok/s | "
           f"TTFT {ttft * 1000:6.0f} ms")
@@ -157,16 +118,11 @@ async def main() -> None:
             "model": args.model, "prompt": prompt, "max_tokens": 64,
             "temperature": 0, "stream": True, "stream_options": {"include_usage": True},
         })
-    rate, per_step = read_acceptance(args.base_url, headers, args.spec_tokens)
-    print(f"  acceptance rate = {rate * 100:.1f}%  tokens/step = {per_step:.2f}")
-
     for max_tokens in (512, 1024):
         print(f"\n=== 8K prompt → {max_tokens} output ===")
         for level in levels:
-            await run_level(args.base_url, args.model, prompt, max_tokens, level, headers, per_step)
+            await run_level(args.base_url, args.model, prompt, max_tokens, level, headers, args.spec_tokens)
             await asyncio.sleep(3)
-        rate, per_step = read_acceptance(args.base_url, headers, args.spec_tokens)
-        print(f"  (updated) acceptance rate = {rate * 100:.1f}%  tokens/step = {per_step:.2f}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,26 @@
+diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek_v41_encoding.py
+--- a/vllm/tokenizers/deepseek_v41_encoding.py
++++ b/vllm/tokenizers/deepseek_v41_encoding.py
+@@ -413,7 +413,11 @@
+             )
+ 
+     elif role == "developer":
+-        assert content, f"Invalid message for role `{role}`: {msg}"
++        # Tools may be supplied separately from the developer message.
++        if content is None:
++            content = ""
++        if not isinstance(content, str):
++            raise TypeError("developer content must be a string or null")
+ 
+         content_developer = USER_SP_TOKEN
+         content_developer += content
+@@ -614,7 +618,8 @@
+             )
+         add_generation_prompt = False
+ 
+-    context = context if context else []
++    # Sorting the combined list below mutates nested context blocks.
++    context = copy.deepcopy(context) if context else []
+ 
+     # Preprocess: merge tool messages and sort tool results
+     messages = merge_tool_messages(messages)

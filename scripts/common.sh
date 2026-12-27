@@ -46,8 +46,8 @@ rm -f "$_dsv41_env_backup"
 unset _dsv41_cfg _dsv41_env_backup
 
 # ---- paths -----------------------------------------------------------------
-: "${DSV41_ROOTFS:=/cache/dsv41-v034rc1-rootfs}"
-: "${DSV41_MODEL:=$DSV41_PROJECT_ROOT/models/DeepSeek-V4.1-Flash-1017-w8a8}"
+: "${DSV41_ROOTFS:=/cache/dsv41-v035rc1-rootfs}"
+: "${DSV41_MODEL:=$DSV41_PROJECT_ROOT/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend}"
 : "${DSV41_RESULTS:=$DSV41_PROJECT_ROOT/logs}"
 : "${DSV41_LOG_DIR:=$DSV41_PROJECT_ROOT/logs}"
 : "${DSV41_PID_DIR:=/tmp}"
@@ -60,7 +60,7 @@ unset _dsv41_cfg _dsv41_env_backup
 : "${DSV41_TP:=4}"
 
 # API key. Accept the legacy name as a fallback but prefer DSV41_API_KEY.
-: "${DSV41_API_KEY-${DSV41_W8A8_API_KEY:-}}"
+: "${DSV41_API_KEY=${DSV41_W8A8_API_KEY:-}}"
 
 # ---- pid files -------------------------------------------------------------
 : "${DSV41_SERVE_PID_FILE:=$DSV41_PID_DIR/dsv41_serve.pid}"
@@ -76,9 +76,10 @@ unset _dsv41_cfg _dsv41_env_backup
 #         image (scripts/container.sh). Works on older hosts such as Kylin V10
 #         (glibc 2.28) and needs no registry access.
 : "${DSV41_RUNTIME:=native}"
-: "${DSV41_IMAGE:=quay.io/ascend/vllm-ascend:v0.34.0rc1-a3}"
-: "${DSV41_CONTAINER:=dsv41}"
-: "${DSV41_STATE_DIR:=$DSV41_PROJECT_ROOT/state}"
+: "${DSV41_IMAGE:=quay.io/ascend/vllm-ascend:v0.35.0rc1-a3}"
+readonly DSV41_RELEASE_ID=sha256:154016730f23aa39fc0e3957ce84dec51dd81160620305e0ee17df3d277b6561
+: "${DSV41_CONTAINER:=dsv41-v035rc1}"
+: "${DSV41_STATE_DIR:=$DSV41_PROJECT_ROOT/state/v035rc1}"
 # Identifies the processes of this deployment (see "process scoping" below).
 : "${DSV41_INSTANCE_ID:=dsv41-$DSV41_PORT}"
 

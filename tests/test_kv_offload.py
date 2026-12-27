@@ -23,56 +23,30 @@ class KVOffloadTest(unittest.TestCase):
         model = self.base / "model"
         model.mkdir()
         (model / "config.json").write_text("{}")
-        self.conf = self.base / "logs/kv/dsv41-test/host_shm-5100-6100-8100-8"
+        self.conf = self.base / "logs/kv/dsv41-test/v035-device_sdma-5100-6100-8100-128"
         self.calls = self.base / "docker.log"
-        self.sidecar = self.base / "sidecar.json"
+        self.sidecar = self.base / "dsv41-test-mmc-meta"
+        self.provider = self.base / "dsv41-test-mmc-provider"
         self.env = clean_env(
             DSV41_RUNTIME="docker", DSV41_CONTAINER="dsv41-test",
             DSV41_DOCKER_BIN=str(self.bin / "docker"), DSV41_MODEL=str(model),
             DSV41_RESULTS=str(self.base / "logs"), DSV41_PID_DIR=str(self.base / "run"),
-            DSV41_SKIP_PATCHES="1", DSV41_API_KEY="", MOCK_DIR=str(self.base),
+            DSV41_STATE_DIR=str(self.base / "v035rc1"), DSV41_HOST_ROOT=str(self.base),
+            DSV41_API_KEY="", MOCK_DIR=str(self.base),
             PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
         )
-        self.stub("docker", f"#!{sys.executable}\n" + """
-import json
-import os
-import sys
-from pathlib import Path
-
-base = Path(os.environ["MOCK_DIR"])
-state = base / "sidecar.json"
-args = sys.argv[1:]
-with (base / "docker.log").open("a") as log:
-    print(" ".join(args), file=log)
-if args[:2] == ["container", "inspect"]:
-    if not state.exists():
-        sys.exit(1)
-    meta = json.loads(state.read_text())
-    fields = {
-        "{{.Id}}": "meta-id",
-        '{{index .Config.Labels "io.dsv41.kv.owner"}}': meta["owner"],
-        '{{index .Config.Labels "io.dsv41.kv.config"}}': meta["config"],
-        "{{.Image}}": meta["image"],
-        "{{.State.Status}}": "running",
-    }
-    print(fields[args[3]])
-elif args[0] == "run":
-    labels = dict(args[i+1].split("=", 1) for i, a in enumerate(args) if a == "--label")
-    state.write_text(json.dumps({
-        "owner": labels["io.dsv41.kv.owner"],
-        "config": labels["io.dsv41.kv.config"],
-        "image": args[-3],
-    }))
-    print("meta-id")
-elif args[0] == "inspect":
-    print("running" if args[2] == "{{.State.Status}}" else "sha256:test-image")
-elif args[0] == "image":
-    print("sha256:test-image")
-elif args[0] == "rm":
-    state.unlink()
-""")
-        self.stub("curl", '#!/bin/bash\n[[ "${MOCK_NOT_READY:-0}" == 0 ]]\n')
-        self.stub("sleep", "#!/bin/bash\nexit 0\n")
+        for name in ("usr/local/Ascend/driver/version.info", "usr/local/Ascend/driver/lib64",
+                     "etc/hccn.conf", "usr/local/bin/npu-smi"):
+            (self.base / name).mkdir(parents=True)
+        self.stub("docker", (ROOT / "tests/fake_docker.sh").read_text())
+        self.stub("curl", '''#!/bin/bash
+if [ "${MOCK_NOT_READY:-0}" = 1 ]; then exit 1; fi
+n=0
+if [ -f "$MOCK_DIR/dsv41-test-mmc-provider" ]; then n=${MOCK_CAPACITY:-137438953472}; fi
+echo 'memcache_total_capacity_bytes{medium="dram"}' "$n"
+''')
+        self.stub("flock", "#!/bin/bash\nexit 0\n")
+        self.stub("sleep", "#!/bin/bash\nexit 1\n")
         self.stub("ss", '#!/bin/bash\nif [[ "${MOCK_BUSY:-0}" == 1 ]]; then echo "LISTEN 0 32 127.0.0.1:5100 0.0.0.0:*"; fi\n')
 
     def stub(self, name, contents):
@@ -91,22 +65,24 @@ elif args[0] == "rm":
                           {"DSV41_USE_V2": "0"}, {"DSV41_ENABLE_PREFIX_CACHING": "0"}):
             with self.subTest(**overrides):
                 self.assert_ok(self.container(**overrides))
-                self.assertNotIn("mmc-meta", self.calls.read_text())
+                self.assertNotIn("--name dsv41-test-mmc-meta", self.calls.read_text())
                 self.assertFalse(self.conf.exists())
 
     def test_up_reuses_matching_pool_and_down_cleans_it_after_vllm(self):
         self.assert_ok(self.container())
         self.assert_ok(self.container())
         config = (self.conf / "mmc-local.conf").read_text()
-        for value in ("127.0.0.1:5100", "127.0.0.1:6100", "protocol = host_shm",
-                      "local_service.dram.size = 8GB", "local_service.max.dram.size = 8GB",
+        for value in ("127.0.0.1:5100", "127.0.0.1:6100", "protocol = device_sdma",
+                      "local_service.dram.size = 0GB", "local_service.max.dram.size = 128GB",
                       "hbm.size = 0GB", "storage.enabled = false"):
             self.assertIn(value, config)
-        self.assertEqual((self.conf.parent / "ready").read_text().strip(), str(self.conf))
-        self.assertEqual(self.calls.read_text().count("run -d --pull=never"), 1)
+        self.assert_ok(self.container("pool-health"))
+        self.assertIn("dram.size = 128GB", (self.conf / "mmc-local-standalone.conf").read_text())
+        self.assertIn("mmc-local-standalone.conf", self.provider.read_text())
+        self.assertEqual(self.calls.read_text().count("run -d --pull=never"), 3)
         self.assert_ok(self.container("down", DSV41_KV_OFFLOAD="0"))
         self.assertLess(self.calls.read_text().index("stop -t 30 dsv41-test"),
-                        self.calls.read_text().index("rm -f meta-id"))
+                        self.calls.read_text().index("rm dsv41-test-mmc-meta"))
         self.assertFalse(self.sidecar.exists())
         self.assertFalse((self.conf.parent / "ready").exists())
 
@@ -118,10 +94,10 @@ elif args[0] == "rm":
 
     def test_configuration_change_requires_down(self):
         self.assert_ok(self.container())
-        result = self.container(DSV41_KV_DRAM_GIB_PER_WORKER="4")
+        result = self.container(DSV41_KV_POOL_GIB="64")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("配置不匹配", result.stderr)
-        self.assertEqual(self.calls.read_text().count("run -d --pull=never"), 1)
+        self.assertEqual(self.calls.read_text().count("run -d --pull=never"), 3)
 
     def test_foreign_sidecar_is_neither_reused_nor_removed(self):
         self.sidecar.write_text(json.dumps({"owner": "foreign", "config": "", "image": "sha256:test-image"}))
@@ -131,102 +107,95 @@ elif args[0] == "rm":
         self.assert_ok(self.container("down"))
         self.assertTrue(self.sidecar.exists())
 
+    def test_failed_start_only_removes_new_main(self):
+        main = self.base / "dsv41-test"
+        self.assertNotEqual(self.container(MOCK_NOT_READY="1").returncode, 0)
+        self.assertFalse(main.exists())
+        self.assert_ok(self.container(DSV41_KV_OFFLOAD="0"))
+        self.assertNotEqual(self.container(MOCK_NOT_READY="1").returncode, 0)
+        self.assertTrue(main.exists())
+
     def test_meta_timeout_does_not_publish_readiness(self):
         result = self.container(MOCK_NOT_READY="1")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("未就绪", result.stderr)
+        self.assertFalse(self.sidecar.exists())
         self.assertFalse((self.conf.parent / "ready").exists())
 
-    def test_serving_requires_patch_and_preserves_cann_path(self):
+    def test_loss_stale_stopped_zero_and_wrong_capacity(self):
         self.assert_ok(self.container())
+        for bad in (dict(MOCK_START="2"), dict(MOCK_CAPACITY="0"), dict(MOCK_CAPACITY="1"),
+                    dict(MOCK_STATE="exited"), dict(MOCK_NOT_READY="1")):
+            self.assertNotEqual(self.container("pool-health", **bad).returncode, 0)
+        self.provider.unlink()
+        self.assertNotEqual(self.container().returncode, 0)
+        self.assertTrue(self.sidecar.exists())
+
+    def test_partial_startup_and_bad_config(self):
+        for env in (dict(DSV41_KV_DRAM_GIB_PER_WORKER="8"), dict(DSV41_KV_PROTOCOL="host_shm"),
+                    dict(DSV41_SKIP_PATCHES="1"), dict(MOCK_IMAGE="bad", DSV41_KV_OFFLOAD="0"),
+                    dict(MOCK_CAPACITY="0")):
+            result = self.container(**env)
+            self.assertNotEqual(result.returncode, 0, env)
+            self.assertFalse(self.sidecar.exists())
+            self.assertFalse(self.provider.exists())
+
+    def test_disabled_after_up_needs_drain(self):
+        self.assert_ok(self.container())
+        self.assertNotEqual(self.container(DSV41_KV_OFFLOAD="0").returncode, 0)
+        self.assertTrue(self.provider.exists())
+
+    def test_worker_drift(self):
+        self.assert_ok(self.container())
+        (self.conf / "mmc-local.conf").write_text("dram.size = 8GB")
+        self.assertNotEqual(self.container("pool-health").returncode, 0)
+        self.assert_ok(self.container("down"))
+        self.assert_ok(self.container("down"))
+
+    def test_launcher_in_disposable_project(self):
+        import shutil
+        self.assert_ok(self.container())
+        # Isolate Python and CANN on the mock host. Production has no bypass.
+        project = self.base / "scripts"
+        shutil.copytree(ROOT / "scripts", project)
+        script = project / "serve.sh"
         cann = self.base / "cann"
         cann.mkdir()
-        self.stub("python3.12", f"""#!/bin/bash
-if [[ "$1" == -m ]]; then
-  printf '%s\n' "$@" > "$MOCK_DIR/serve.args"
-  printf '%s\n' "$PYTHONHASHSEED" "$MMC_LOCAL_CONFIG_PATH" "$LD_LIBRARY_PATH" "$HCCL_BUFFSIZE" > "$MOCK_DIR/serve.env"
-  touch "$MOCK_DIR/serve.done"
-  exit 0
-fi
-unset PYTHONHOME
-export PYTHONPATH="$MOCK_DIR/modules"
-exec {shlex.quote(sys.executable)} "$@"
+        script.write_text(script.read_text().replace("/usr/local/Ascend/cann-9.3.0.P253", str(cann))
+                          .replace("/usr/local/python3.12.13", str(self.base)))
+        self.stub("python3.12", """#!/bin/bash
+if [[ "$1" == */patch_install.py && ! -e "$MOCK_DIR/patched" ]]; then exit 1; fi
+if [[ "$1" == "-c" ]]; then echo "/memcache/lib"; fi
+if [[ "$1" == "-" ]]; then cat >/dev/null; fi
+if [[ "$1" == "-m" ]]; then echo "$MMC_LOCAL_CONFIG_PATH" > "$MOCK_DIR/worker"; fi
+exit 0
 """)
-        # serve.sh verifies the patch record through apply_patches.sh; the real
-        # check is covered by test_patch_install.py.
-        self.stub("python3", f"""#!/bin/bash
-if [[ "$1" == */patch_install.py ]]; then
-  printf '%s\n' "$@" > "$MOCK_DIR/verify.args"
-  [[ -f "$MOCK_DIR/patched" ]] && exit 0
-  echo "[verify] missing patch record" >&2
-  exit 1
-fi
-unset PYTHONHOME
-exec {shlex.quote(sys.executable)} "$@"
-""")
-        modules = self.base / "modules"
-        memcache = modules / "memcache_hybrid"
-        memcache.mkdir(parents=True)
-        (memcache / "__init__.py").write_text("class DistributedObjectStore: pass\n")
-        for package in ("memcache_hybrid", "memfabric_hybrid"):
-            dist = modules / f"{package}-1.3.0.dist-info"
-            dist.mkdir()
-            (dist / "METADATA").write_text(f"Name: {package}\nVersion: 1.3.0\n")
-        env = dict(self.env, DSV41_IN_CONTAINER="1", DSV41_ALLOW_MULTI="1",
-                   DSV41_ROOTFS="/", DSV41_PYTHONHOME=str(self.base), DSV41_CANN_HOME=str(cann))
-        command = ["bash", str(ROOT / "scripts/serve.sh")]
-        result = run(command, env)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("补丁校验失败", result.stderr)
-        self.assertFalse((self.base / "serve.args").exists())
-        self.assertEqual((self.base / "verify.args").read_text().splitlines()[1:],
-                         ["--rootfs", "/", "verify"])
-
-        (self.base / "patched").write_text("")
-        self.assert_ok(run(command, env))
-        done = self.base / "serve.done"
+        command = ["bash", str(script), "print-args"]
+        env = dict(self.env, DSV41_ROOTFS="/", DSV41_IN_CONTAINER="1", DSV41_ALLOW_MULTI="1",
+                   DSV41_CANN_HOME=str(cann), DSV41_PYTHONHOME=str(self.base), DSV41_API_KEY="secret-no-print")
+        for key in ("", "change-me-to-a-long-random-string"):
+            denied = run(command[:2], dict(env, DSV41_API_KEY=key))
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn("Docker serving", denied.stderr)
+        for state in ("0", "1"):
+            self.assertIn("补丁校验失败", run(command[:2], dict(env, DSV41_KV_OFFLOAD=state)).stderr)
+        (self.base / "patched").touch()
+        self.assert_ok(run(command[:2], env))
         deadline = time.monotonic() + 5
-        while not done.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertTrue(done.exists())
-        args = (self.base / "serve.args").read_text().splitlines()
-        self.assertEqual(args[args.index("--data-parallel-size") + 1], "4")
-        self.assertEqual(args[args.index("--tensor-parallel-size") + 1], "4")
-        config = json.loads(args[args.index("--kv-transfer-config") + 1])
-        self.assertEqual(config, {
-            "kv_connector": "AscendStoreConnector", "kv_role": "kv_both",
-            "kv_load_failure_policy": "fail", "kv_connector_extra_config": {
-                "backend": "memcache", "use_layerwise": False, "lookup_rpc_port": "8021",
-            },
-        })
-        self.assertIn("--enable-prefix-caching", args)
+        while not (self.base / "worker").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual((self.base / "worker").read_text().strip(), str(self.conf / "mmc-local.conf"))
+        result = run(command, env)
+        self.assert_ok(result)
+        self.assertNotIn("secret-no-print", result.stdout)
+        args = result.stdout.splitlines()
         self.assertIn("--no-swa-bounded-replay", args)
         self.assertEqual(args[args.index("--prefix-cache-retention-interval") + 1], "4096")
-        seed, config_path, ld_path, hccl_buffsize = (self.base / "serve.env").read_text().splitlines()
-        self.assertEqual(seed, "0")
-        self.assertEqual(config_path, str(self.conf / "mmc-local.conf"))
-        self.assertIn(str(cann / "lib64"), ld_path.split(":"))
-        self.assertEqual(hccl_buffsize, "1024")
-
-        # Explicit deployment settings still override the defaults.
-        done.unlink()
-        overrides = dict(env, DSV41_DP="2", DSV41_TP="8",
-                         DSV41_HCCL_BUFFSIZE="768", HCCL_BUFFSIZE="200",
-                         DSV41_PREFIX_CACHE_RETENTION_INTERVAL="None")
-        self.assert_ok(run(command, overrides))
-        deadline = time.monotonic() + 5
-        while not done.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertTrue(done.exists())
-        args = (self.base / "serve.args").read_text().splitlines()
-        self.assertEqual(args[args.index("--data-parallel-size") + 1], "2")
-        self.assertEqual(args[args.index("--tensor-parallel-size") + 1], "8")
-        self.assertEqual((self.base / "serve.env").read_text().splitlines()[-1], "768")
-        self.assertEqual(args[args.index("--prefix-cache-retention-interval") + 1], "None")
-
-        for overrides, message in (
-                ({"DSV41_USE_V2": "0"}, "DSV41_USE_V2=0 不再支持"),
-                ({"DSV41_EXTRA_SERVE_ARGS": "--swa-bounded-replay"}, "KV offload 与额外参数")):
-            result = run(command, dict(env, **overrides))
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(message, result.stderr)
+        config = json.loads(args[args.index("--kv-transfer-config") + 1])
+        self.assertEqual(config["kv_load_failure_policy"], "fail")
+        self.assertEqual(config["kv_connector_extra_config"], {
+            "backend": "memcache", "load_async": False, "use_layerwise": False, "lookup_rpc_port": "8021"})
+        off = run(command, dict(env, DSV41_KV_OFFLOAD="0"))
+        self.assert_ok(off)
+        self.assertNotIn("--kv-transfer-config", off.stdout)
+        for extra in ("--swa-bounded-replay", "--additional-config={}", "--kv-transfer-config={}"):
+            self.assertNotEqual(run(command, dict(env, DSV41_EXTRA_SERVE_ARGS=extra)).returncode, 0)

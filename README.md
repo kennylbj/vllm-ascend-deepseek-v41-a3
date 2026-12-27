@@ -1,18 +1,11 @@
 # vllm-ascend-deepseek-v41-a3
 
-**在单台 8×Ascend 910C（A3，16 die）上原生部署 DeepSeek-V4.1-Flash-1017-w8a8 的完整方案。**
-默认不依赖 docker（rootfs 直跑）；也提供 **docker 运行时**，适合离线 / 旧 glibc 宿主
-（如 Kylin V10）。rootfs、启动参数、优化补丁、watchdog、压测与排障脚本全部放在本仓库。
-
-> Native, reproducible deployment of **DeepSeek-V4.1-Flash-1017-w8a8** on one
-> 8-card Ascend A3 node with vLLM Ascend v0.34.0rc1 — no Docker, just an
-> extracted rootfs plus a hardened launcher.
-
----
+单机 Atlas A3，Linux ARM64，16 个逻辑设备。生产使用本地 Docker 镜像 `v0.35.0rc1-a3` 和已重组的 x0ken0 1214 W4A8 权重。
+切换前请阅读[升级与回滚方案](docs/upgrade-v0.35.0rc1-plan.md)和[离线验证记录](docs/v035-offline-results.md)。尚未在 A3 上验收。
 
 ## 特性
 
-- **原生 rootfs**：把 `quay.nju.edu.cn/ascend/vllm-ascend:v0.34.0rc1-a3`
+- **原生 rootfs**：把 `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3`
   (linux/arm64) 按 OCI 层直接拉取解包(该路径尚未在本版本上验收)，容器镜像里的预编译算子、CANN 9.3.0、
   Python 3.12.13 原样复用，host NPU driver 直连；与机器上其它 vLLM 环境完全隔离。
 - **一键可复现**：manifest 解析、whiteout 处理、SHA-256 校验、执行位修复全部脚本化。
@@ -23,7 +16,7 @@
 - **只清理自己的进程**：服务进程带有 `DSV41_PROC_TAG`，watchdog 重启、`STOP=1`、
   `kill_vllm.sh` 都只处理本部署，不会误杀同机其它 vLLM / NPU 任务。
 - **生产级启动参数**：DP4/TP4、HCCL 1024 MB、DSpark K=5、FULL_DECODE_ONLY
-  37 个 ACL graph 桶、默认 360448 上下文（可调至 1M）、prefix caching、
+  37 个 ACL graph 桶、目标 360448 上下文（上机验收时核对 KV 容量）、prefix caching、
   `prompt_tokens_details`、Engram CPU offload。
 - **少量正确性补丁**：Memcache 查询异常处理、V4.1 prompt 编码安全等，应用记录可校验。
 - **前缀/ KV 感知路由**：external LB 模式下 DP0–DP3 各自监听独立端口，router 消费
@@ -67,15 +60,15 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 | 项 | 版本 / 配置 |
 |---|---|
 | 硬件 | 单机 8×Ascend 910C（A3，每卡 2 die → 16 device，64 GB HBM/die） |
-| 架构 / OS | aarch64 / Linux（Ascend 驱动 25.2.1） |
-| 镜像 | `quay.nju.edu.cn/ascend/vllm-ascend:v0.34.0rc1-a3` |
-| CANN | 9.3.0（镜像内 `/usr/local/Ascend/cann-9.3.0.P257`） |
+| 架构 / OS | aarch64 / Linux（切换前核对 HDK 和固件） |
+| 镜像 | `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3` |
+| CANN | 9.3.0（镜像内 `/usr/local/Ascend/cann-9.3.0.P253`） |
 | Python | 3.12.13（镜像内） |
-| vLLM | 0.34.0（`62d4bc3`） |
-| vLLM Ascend | 0.34.0rc1（`f76408ca5`） |
-| torch / torch_npu | 2.10.0+cpu / 2.10.0.post7 |
-| transformers | 5.14.1 |
-| 权重 | `Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8`，W8A8_DYNAMIC，728 GB / 142 shard |
+| vLLM | 0.35.0（`4cc0dd4`） |
+| vLLM Ascend | 0.35.0rc1（`4ec488863`） |
+| torch / torch_npu | 2.13.0+cpu / 2.13.0.post1+dev20261216 |
+| transformers | 5.19.0 |
+| 权重 | `x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，W4A8，约 490 GiB / 83 个索引分片 |
 | 上下文 | 默认 360,448 tokens（`DSV41_MAX_MODEL_LEN`，可调至 1,048,576） |
 | 服务名 | `dsv41`（必须与客户端 `model` 一致） |
 
@@ -128,61 +121,9 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 
 ## 快速开始
 
-> 需要 root（或对 rootfs 目录与 NPU 设备有权限的账号），约 750 GB 权重空间、
-> 25 GB 以上空闲空间用于 rootfs。
->
-> **离线服务器 / 宿主 glibc < 2.35（如 Kylin V10）**：不要走下面的 rootfs 流程，
-> 直接看 [`docs/offline-deployment.md`](docs/offline-deployment.md)（`DSV41_RUNTIME=docker`）。
-
-```bash
-git clone <this-repo> vllm-ascend-deepseek-v41-a3
-cd vllm-ascend-deepseek-v41-a3
-
-# 1) 配置（至少确认 ROOTFS / MODEL / API KEY）
-cp config/dsv41.env.example config/dsv41.local.env
-$EDITOR config/dsv41.local.env
-
-# 2) 下载权重（约 728 GB）
-pip install modelscope
-modelscope download --model Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8 \
-  --local_dir models/DeepSeek-V4.1-Flash-1017-w8a8
-# 若用仓库内目录，请在 config/dsv41.local.env 设置：
-#   DSV41_MODEL=$PWD/models/DeepSeek-V4.1-Flash-1017-w8a8
-
-# 3) 解包 v0.34.0rc1-a3 rootfs（自动处理 OCI whiteout；该路径尚未在本版本上验收）
-bash scripts/setup_rootfs.sh
-
-# 4) 应用补丁（幂等）
-bash scripts/apply_patches.sh apply
-bash scripts/apply_patches.sh verify
-
-# 5) 只读预检（硬件 / rootfs / 权重 / 补丁 / 端口）
-bash scripts/doctor.sh
-
-# 6) 启动服务（首次约 6 分钟）
-#    默认 external 模式：router 8021 + supervisor 8020 + rank 8022–8025
-bash scripts/serve.sh
-STATUS=1 bash scripts/serve.sh
-
-# 7) 验证
-python3 tests/smoke_test.py
-curl --noproxy '*' http://127.0.0.1:8021/router/stats \
-  -H "Authorization: Bearer $DSV41_API_KEY"
-```
-
-生产环境建议由 watchdog 托管：
-
-```bash
-bash scripts/watchdog.sh start      # 自动拉起服务并持续监控
-bash scripts/watchdog.sh status
-bash scripts/watchdog.sh stop       # 只停 watchdog，不影响正在运行的服务
-```
-
-停止并清理全部进程：
-
-```bash
-bash scripts/kill_vllm.sh
-```
+按[离线部署指南](docs/offline-deployment.md)准备独立配置。保留现网模型绝对路径和密钥，使用全新容器名和编译缓存。不要覆盖现网配置。
+`make image-test` 在临时容器中进行无网络测试。`make checkpoint` 对现有权重做完整校验，须在停流前完成。
+确认驱动、HCCS、LingQu 和内存满足要求后，在维护窗口执行[第 7 节](docs/upgrade-v0.35.0rc1-plan.md#7-single-cutover-with-rollback)。
 
 ## 调用示例
 

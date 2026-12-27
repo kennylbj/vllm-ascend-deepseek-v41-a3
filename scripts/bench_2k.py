@@ -22,12 +22,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import os
 import statistics
 import time
 
 import aiohttp
+from stream_metrics import one_request
 
 PARAGRAPH = (
     "Transformer架构的核心是自注意力机制。对于输入序列X，通过可学习的权重矩阵W_Q、W_K、W_V"
@@ -37,44 +37,6 @@ PARAGRAPH = (
     "每层包含注意力子层、残差连接、LayerNorm、前馈网络FFN。现代变体用RMSNorm替代LayerNorm，"
     "用SwiGLU替代ReLU。GPT系列只用Decoder，BERT只用Encoder。大语言模型都基于Transformer。"
 )
-
-
-async def one_request(session: aiohttp.ClientSession, url: str, payload: dict) -> dict:
-    started = time.perf_counter()
-    ttft = None
-    last_token_at = started
-    usage_tokens = 0
-    chunks = 0
-    async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=900)) as resp:
-        if resp.status != 200:
-            body = await resp.text()
-            return {"error": f"HTTP {resp.status}: {body[:160]}"}
-        async for raw in resp.content:
-            line = raw.strip()
-            if not line or line == b"data: [DONE]":
-                continue
-            if not line.startswith(b"data: "):
-                continue
-            try:
-                chunk = json.loads(line[6:])
-            except json.JSONDecodeError:
-                continue
-            if chunk.get("usage"):
-                usage_tokens = chunk["usage"].get("completion_tokens", usage_tokens)
-            choices = chunk.get("choices") or []
-            if choices and choices[0].get("text"):
-                if ttft is None:
-                    ttft = time.perf_counter() - started
-                last_token_at = time.perf_counter()
-                chunks += 1
-    tokens = usage_tokens or chunks
-    decode_time = max(last_token_at - started - (ttft or 0.0), 1e-9)
-    return {
-        "ttft": ttft or 0.0,
-        "tokens": tokens,
-        "decode_tps": (tokens - 1) / decode_time if tokens > 1 else 0.0,
-        "total": last_token_at - started,
-    }
 
 
 async def run_level(base_url: str, model: str, prompt: str, max_tokens: int, concurrency: int,
@@ -97,6 +59,7 @@ async def run_level(base_url: str, model: str, prompt: str, max_tokens: int, con
                 *[one_request(session, url, payload) for _ in range(concurrency)]
             )
             wall = time.perf_counter() - started
+            print("cached prompt tokens", sum(r["cached"] for r in results))
             ok = [r for r in results if "error" not in r]
             if not ok:
                 err = next((r["error"] for r in results if "error" in r), "unknown")

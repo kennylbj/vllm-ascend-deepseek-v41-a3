@@ -65,6 +65,13 @@ class AnalyzeTest(unittest.TestCase):
         self.assertEqual(sorted(self.samples), [0, 1])
         self.assertEqual(len(self.samples[0]), 60)
 
+    def test_release_log_fields(self):
+        line = stat_line(3, 0, 23.0, 2, 48.2)[0].replace(
+            "NPU KV", "Deferred: 1 reqs, Finished: 2 reqs, KV fetch: 0 waiting to start, "
+            "1 in progress, 0 completed waiting, Preemptions: 3, NPU KV")
+        samples, _ = asl.parse_log([line])
+        self.assertEqual(next(iter(samples[3].values())).kv, 48.2)
+
     def test_stall_and_healthy_shares(self) -> None:
         self.assertEqual(self.rep["active"], 60)
         self.assertAlmostEqual(self.rep["stalled_share"], 0.5)

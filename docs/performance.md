@@ -1,5 +1,9 @@
 # 性能与调优
 
+## v0.35.0rc1 测量边界
+
+下文数字来自历史环境。新版本在 1214 W4A8 A3 上没有实测吞吐结论。压测读取有效配置和鉴权，TTFT 从首个非空文本计算，SSE 错误、缺失 usage 或结束标记均使测量失败。8K 脚本按并发档对相同标签的 DSpark 计数器做差，计数重置或分母为零时停止。按相同长度、并发和缓存状态比对。端到端验收见[升级方案](upgrade-v0.35.0rc1-plan.md)。
+
 所有数据来自单机 8×Ascend 910C（A3，16 die），配置：
 DP2/TP8、Model Runner V2、DSpark K=5、FULL_DECODE_ONLY、1M 上下文上限、
 `--max-num-batched-tokens 16384`、6 个优化 gate、

@@ -23,6 +23,11 @@ set -uo pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=common.sh
 . "$SELF_DIR/common.sh"
+. "$SELF_DIR/kv_offload.sh"
+
+pool_healthy() {
+  [ "$DSV41_KV_OFFLOAD" = 0 ] || bash "$SELF_DIR/container.sh" pool-health
+}
 
 dsv41_unset_proxy
 
@@ -61,7 +66,7 @@ rotate_log() {
 }
 
 is_healthy() {
-  curl -sf --noproxy '*' --max-time "$DSV41_HEALTH_TIMEOUT" -o /dev/null "$HEALTH_URL" 2>/dev/null
+  pool_healthy && curl -sf --noproxy '*' --max-time "$DSV41_HEALTH_TIMEOUT" -o /dev/null "$HEALTH_URL" 2>/dev/null
 }
 
 # ---- watchdog process discovery -------------------------------------------
@@ -178,9 +183,26 @@ restart_service() {
 # ---- main loop -------------------------------------------------------------
 run_loop() {
   log "watchdog 启动 (port=$DSV41_PORT, health=$HEALTH_URL, interval=${DSV41_CHECK_INTERVAL}s, grace=${DSV41_GRACE_PERIOD}s)"
-  local unhealthy_since=0 ever_healthy=0
+  local unhealthy_since=0 ever_healthy=0 pool_attempts=0
   while true; do
     rotate_log
+    # A brief scrape timeout should not force a full model reload.
+    if ! pool_healthy && ! (sleep 3 && pool_healthy); then
+      log "Standalone Memcache unavailable. Stopping workers before pool recovery."
+      rm -f "$DSV41_RESULTS/kv/$DSV41_CONTAINER/ready"
+      stop_service
+      pool_attempts=$((pool_attempts + 1))
+      if [ "$pool_attempts" -gt 2 ]; then
+        log "Pool recovery exhausted. Keep ingress closed and roll back."
+        return 1
+      fi
+      if bash "$SELF_DIR/container.sh" down && start_service; then
+        log "Standalone pool and workers recovered"
+      else
+        sleep "$DSV41_FAILURE_COOLDOWN"
+      fi
+      continue
+    fi
     if is_healthy; then
       [ "$unhealthy_since" -ne 0 ] && log "服务恢复健康"
       unhealthy_since=0
