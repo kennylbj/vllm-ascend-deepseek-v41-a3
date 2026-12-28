@@ -23,6 +23,8 @@ help:
 	@echo "  make status          服务状态"
 	@echo "  make stop            停止服务（含残留清理）"
 	@echo "  make kill            停止 watchdog + 服务 + NPU worker"
+	@echo "  make drain-stop      停止托管后，排空并停止本部署"
+	@echo "  make resume          重新验收后解除本机 router 排空"
 	@echo "  make watchdog-start  启动 watchdog（生产推荐）"
 	@echo "  make watchdog-status watchdog 状态"
 	@echo "  make watchdog-stop   停止 watchdog（不影响服务）"
@@ -80,6 +82,10 @@ stop:
 
 kill:
 	bash $(ROOT)/scripts/kill_vllm.sh
+
+.PHONY: drain-stop resume
+drain-stop resume:
+	bash $(ROOT)/scripts/watchdog.sh $@
 
 watchdog-start:
 	bash $(ROOT)/scripts/watchdog.sh start

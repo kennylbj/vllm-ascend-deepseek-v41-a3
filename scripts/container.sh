@@ -62,14 +62,36 @@ need_docker() {
   "$DSV41_DOCKER_BIN" info >/dev/null 2>&1 || die "docker daemon 不可用（systemctl status docker）"
 }
 
-container_state() {
-  "$DSV41_DOCKER_BIN" inspect -f '{{.State.Status}}' "$DSV41_CONTAINER" 2>/dev/null || true
-}
-
 # ---- Memcache MetaService lifecycle -----------------------------------------
 
 kv_meta_inspect() {
   "$DSV41_DOCKER_BIN" container inspect -f "$2" "$1"
+}
+
+# Only a successful Docker inventory can establish absence after an inspect
+# error. A failed/empty inspect of a listed container must abort the operation.
+container_field() {
+  local name="$1" format="$2" value names
+  if value=$(kv_meta_inspect "$name" "$format" 2>/dev/null) && [ -n "$value" ]; then
+    printf '%s\n' "$value"
+    return 0
+  fi
+  names=$("$DSV41_DOCKER_BIN" container ls --all --format '{{.Names}}') ||
+    die "Cannot establish Docker container inventory"
+  if grep -Fxq -- "$name" <<< "$names"; then
+    die "Cannot inspect existing container $name"
+  fi
+}
+
+container_state() {
+  container_field "$DSV41_CONTAINER" '{{.State.Status}}'
+}
+
+pool_exists() {
+  local meta provider
+  meta=$(container_field "$DSV41_CONTAINER-mmc-meta" '{{.Id}}') || die "Unknown MetaService state"
+  provider=$(container_field "$DSV41_CONTAINER-mmc-provider" '{{.Id}}') || die "Unknown provider state"
+  [ -n "$meta" ] || [ -n "$provider" ]
 }
 
 kv_check_ports_free() {
@@ -140,27 +162,30 @@ kv_cleanup_attempt() {
   fi
 }
 
+check_workers_stopped() {
+  if dsv41_find_serve_pid >/dev/null || [ -n "$(dsv41_instance_pids)" ]; then
+    die "Serving processes still present, preserving pool"
+  fi
+}
+
 kv_meta_up() {
   local image_id="$1" meta="$DSV41_CONTAINER-mmc-meta" provider="$DSV41_CONTAINER-mmc-provider"
   local conf ready deadline
   conf=$(dsv41_kv_config_dir)
   ready="${conf%/*}/ready"
-  if kv_meta_inspect "$meta" '{{.Id}}' >/dev/null 2>&1 ||
-     kv_meta_inspect "$provider" '{{.Id}}' >/dev/null 2>&1; then
+  if pool_exists; then
     if kv_health; then return 0; fi
     # Both services normally exit on host shutdown. Never reconnect live workers.
     if kv_expected "$meta" && kv_expected "$provider" &&
        [ "$(kv_meta_inspect "$meta" '{{.State.Status}}')" = exited ] &&
-       [ "$(kv_meta_inspect "$provider" '{{.State.Status}}')" = exited ] &&
-       ! dsv41_find_serve_pid >/dev/null; then
+       [ "$(kv_meta_inspect "$provider" '{{.State.Status}}')" = exited ]; then
+      check_workers_stopped
       kv_meta_down
     else
       die "Memcache 归属、镜像或配置不匹配 / provider unhealthy. Drain workers and run down first."
     fi
   fi
-  if dsv41_find_serve_pid >/dev/null; then
-    die "Refusing to create a new pool under live workers"
-  fi
+  check_workers_stopped
   rm -f "$ready"
   kv_check_ports_free
   "$DSV41_DOCKER_BIN" exec "$DSV41_CONTAINER" python3 "$SELF_DIR/host_capacity.py" \
@@ -214,16 +239,22 @@ kv_meta_up() {
 
 kv_meta_down() {
   local name id
+  local -a ids=()
+  # Verify the whole group first. Do not remove a healthy provider only to
+  # discover that the MetaService cannot be inspected or belongs to someone else.
   for name in "$DSV41_CONTAINER-mmc-provider" "$DSV41_CONTAINER-mmc-meta"; do
-    if id=$(kv_meta_inspect "$name" '{{.Id}}' 2>/dev/null); then
-      if ! kv_owned "$id"; then
-        warn "Skipping foreign Memcache container $name"
-        return 0
-      fi
-      "$DSV41_DOCKER_BIN" stop -t 30 "$id" >/dev/null
-      "$DSV41_DOCKER_BIN" rm "$id" >/dev/null
+    id=$(container_field "$name" '{{.Id}}') || die "Unknown sidecar state for $name"
+    if [ -n "$id" ]; then
+      kv_owned "$id" || die "Cannot confirm Memcache ownership for $name"
+      ids+=("$id")
     fi
   done
+  if [ "${#ids[@]}" -gt 0 ]; then
+    for id in "${ids[@]}"; do
+      "$DSV41_DOCKER_BIN" stop -t 30 "$id" >/dev/null
+      "$DSV41_DOCKER_BIN" rm "$id" >/dev/null
+    done
+  fi
   rm -f "$DSV41_RESULTS/kv/$DSV41_CONTAINER/ready"
 }
 
@@ -440,34 +471,42 @@ cmd_up() {
     bash "$SELF_DIR/image_env.sh" python3 "$SELF_DIR/patch_install.py" --rootfs / apply
   if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
     kv_meta_up "$DSV41_RELEASE_ID"
-  elif kv_meta_inspect "$DSV41_CONTAINER-mmc-provider" '{{.Id}}' >/dev/null 2>&1 ||
-       kv_meta_inspect "$DSV41_CONTAINER-mmc-meta" '{{.Id}}' >/dev/null 2>&1; then
+  elif pool_exists; then
     die "Drain and run container-down before disabling an existing KV pool"
   fi
   trap - EXIT
   info "✅ 容器就绪: $DSV41_CONTAINER"
 }
 
+stop_main_and_pool() {
+  local action="$1" state id
+  state=$(container_state) || die "Unknown serving container state"
+  if [ -n "$state" ]; then
+    id=$(kv_meta_inspect "$DSV41_CONTAINER" '{{.Id}}') || die "Cannot identify serving container"
+    [ -n "$id" ] && main_owned "$id" || die "Unowned serving container"
+    info "Stopping $DSV41_CONTAINER before pool teardown"
+    "$DSV41_DOCKER_BIN" stop -t 30 "$id" >/dev/null
+    if [ "$action" = recreate ]; then
+      "$DSV41_DOCKER_BIN" rm "$id" >/dev/null
+    fi
+  fi
+  state=$(container_state) || die "Cannot confirm serving container shutdown"
+  case "$state" in
+    ""|exited|created) ;;
+    *) die "Serving container still active, preserving pool" ;;
+  esac
+  check_workers_stopped
+  kv_meta_down
+}
+
 cmd_down() {
   need_docker
-  if [ -z "$(container_state)" ]; then
-    info "容器 $DSV41_CONTAINER 不存在"
-  else
-    check_main_owner
-    info "停止容器 ${DSV41_CONTAINER}（容器内的 vLLM / router 会随之终止；其它容器和进程不受影响）"
-    "$DSV41_DOCKER_BIN" stop -t 30 "$DSV41_CONTAINER" >/dev/null
-  fi
-  kv_meta_down
+  stop_main_and_pool down
 }
 
 cmd_recreate() {
   validate_release
-  if [ -n "$(container_state)" ]; then
-    check_main_owner
-    info "删除容器 $DSV41_CONTAINER"
-    "$DSV41_DOCKER_BIN" rm -f "$DSV41_CONTAINER" >/dev/null
-  fi
-  kv_meta_down
+  stop_main_and_pool recreate
   cmd_up
 }
 

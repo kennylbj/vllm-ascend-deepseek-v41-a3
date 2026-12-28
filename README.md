@@ -129,7 +129,7 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 
 ```bash
 curl --noproxy '*' http://127.0.0.1:8021/v1/chat/completions \
-  -H "Authorization: Bearer $DSV41_API_KEY" \
+  -H @- <<< "Authorization: Bearer $DSV41_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "dsv41",
@@ -142,6 +142,9 @@ curl --noproxy '*' http://127.0.0.1:8021/v1/chat/completions \
 更多客户端示例见 [`docs/api.md`](docs/api.md)。
 
 ## 重要提示
+
+- **凭据文件** 在写入密钥前检查 `config/dsv41.local.env`、`config/dsv41.env` 及 systemd 的 `/etc/dsv41.env`。已存在的文件须归服务用户所有，权限为 `0600` 或 `0400`，禁止软链接。
+- **Docker 运维** 修改参数前关闭入口、停止托管，使用旧配置执行 `make drain-stop`。按[恢复流程](docs/offline-deployment.md#更新服务参数)重新启动并执行 `make resume`。改为内置均衡或禁用池还需 `DSV41_ALLOW_REDUCED_PROFILE=1`。
 
 - **鉴权** 通过 `DSV41_API_KEY` 配置强随机密钥。Docker 对外服务拒绝空值与示例密钥。服务进程通过环境读取，限制宿主、Docker 和配置文件访问。
 - **切换** 保持 `DSV41_SWA_BOUNDED_REPLAY=0`。如需单独验收重放，必须先整组停机并重建池。对外开放前执行 `make runtime-check` 和完整验收。

@@ -41,7 +41,8 @@ bash scripts/kill_vllm.sh --dry-run     # 只列出会处理哪些进程
 git clone <repo-url> vllm-ascend-deepseek-v41-a3
 cd vllm-ascend-deepseek-v41-a3
 
-cp config/dsv41.env.example config/dsv41.local.env
+(umask 077 && cp -n config/dsv41.env.example config/dsv41.local.env)
+chmod 600 config/dsv41.local.env
 $EDITOR config/dsv41.local.env
 ```
 
@@ -54,7 +55,9 @@ DSV41_API_KEY=<长随机字符串>      # 生成: openssl rand -hex 32
 ```
 
 配置优先级：**导出的环境变量 > `config/dsv41.local.env` > `config/dsv41.env` > 脚本默认值**。
-所有脚本都会自动 source 这两个文件。
+脚本加载配置前会检查文件。两份配置及 systemd 的 `/etc/dsv41.env` 均须为服务用户所有的普通文件，权限 `0600` 或 `0400`，禁止软链接。
+
+Docker 参数调整见[离线运维流程](offline-deployment.md#更新服务参数)。先摘流、停止托管并用旧配置执行 `make drain-stop`。关闭池或改为内置均衡须显式设置 `DSV41_ALLOW_REDUCED_PROFILE=1`。
 
 ---
 
@@ -228,13 +231,10 @@ tail -f logs/serve_*.log
 ```
 
 external 模式下会同时启动 `prefix_router.py`（8021）、DP supervisor（8020）和四个
-rank API（8022–8025）。就绪判定仍以 router 的 `/health` 为准；router 只有在所有
-rank 都健康时才返回 200（不需要 API key）：
+rank API（8022–8025）。先检查 supervisor 和所有 rank，执行 `make runtime-check`。排空后重新启动的 Docker 实例还须通过 `make resume`。`/health` 用于流量探测，上线前仍需完成验收。
 
 ```bash
 curl --noproxy '*' -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8021/health
-curl --noproxy '*' http://127.0.0.1:8021/router/stats \
-  -H "Authorization: Bearer $DSV41_API_KEY"
 ```
 
 只重启路由器（不动 vLLM）：

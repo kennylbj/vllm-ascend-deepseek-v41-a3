@@ -923,18 +923,23 @@ class Router:
                 return None
         return None
 
-    def draining(self) -> bool:
-        if self.drain_file and os.path.exists(self.drain_file):
-            return True
+    def pool_matches(self) -> bool:
         # Never silently switch live workers to a replacement pool.
-        return bool(self.pool_ready and
-                    (self.generation is None or self.generation != self._pool_generation()))
+        return not self.pool_ready or (
+            self.generation is not None and self.generation == self._pool_generation())
+
+    def draining(self) -> bool:
+        return bool(self.drain_file and os.path.exists(self.drain_file)) or not self.pool_matches()
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         if request.path == "/router/drained":
             return web.Response(status=200 if self.draining() and not self.inflight else 503)
-        if request.path == "/health":
-            healthy = not self.draining() and all(rank.healthy for rank in self.ranks)
+        if request.path in ("/health", "/router/ready"):
+            # The supervisor needs to check upstream readiness before lifting
+            # the admission barrier. Public health stays red while drained.
+            healthy = self.pool_matches() and all(rank.healthy for rank in self.ranks)
+            if request.path == "/health":
+                healthy = healthy and not self.draining()
             return web.Response(status=200 if healthy else 503,
                                 text="ok" if healthy else "not ready")
         if request.path == "/router/stats":

@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Atlas A3 v0.35.0rc1
 
+- Close the router if drain or pool invalidation fails. Preserve the KV pool when Docker cannot confirm worker shutdown.
+- Guard Docker parameter changes with `make drain-stop` and `make resume`. Verify the supervisor, router, ranks, launch settings and cached token coverage.
+- Require private service-owned configuration files and explicit approval of reduced Docker profiles. Keep bounded replay disabled by default.
+
 - Pin the ARM64 image, P253 runtime and both source revisions. Keep the deployed x0ken0 1214 W4A8 checkpoint, verify the assembled release and separate the compilation cache.
 - Replace embedded worker DRAM with one supervised standalone provider. Review the node total, HDK, HCCS, LingQu and host capacity before enabling it.
 - Rebase lookup fault handling and metrics. Preserve effort budgets and tools-only developer turns, protect caller context, use native literal token handling and format the expert map on CPU.

@@ -24,6 +24,24 @@ export DSV41_PROJECT_ROOT
 # Load configuration files. They are plain shell files with KEY=VALUE lines.
 # Exported DSV41_* variables keep precedence over file values: snapshot them
 # first, source the files, then restore the snapshot.
+# Check before sourcing or exporting anything from these trusted shell files.
+# systemd reads its optional override separately, so check it on the host too.
+dsv41_private_config() {
+  local file="$1" mode
+  [ -e "$file" ] || [ -L "$file" ] || return 0
+  if [ -f "$file" ] && [ ! -L "$file" ] && [ -O "$file" ]; then
+    mode=$(stat -c %a "$file" 2>/dev/null || stat -f %Lp "$file") || return 1
+    case "$mode" in 600|400) return 0 ;; esac
+  fi
+  echo "Require a regular config owned by the service user with mode 0600 or 0400: $file" >&2
+  return 1
+}
+for _dsv41_cfg in "$DSV41_PROJECT_ROOT/config/dsv41.env" "$DSV41_PROJECT_ROOT/config/dsv41.local.env"; do
+  dsv41_private_config "$_dsv41_cfg" || exit 1
+done
+if [ -n "${INVOCATION_ID:-}" ] && [ "${DSV41_IN_CONTAINER:-0}" != 1 ]; then
+  dsv41_private_config /etc/dsv41.env || exit 1
+fi
 _dsv41_env_backup=$(mktemp "${TMPDIR:-/tmp}/dsv41-env.XXXXXX")
 export -p | grep -E '^declare -x DSV41_[A-Za-z0-9_]+=' > "$_dsv41_env_backup" || true
 for _dsv41_cfg in \
@@ -99,7 +117,11 @@ export DSV41_RUNTIME DSV41_IMAGE DSV41_CONTAINER DSV41_STATE_DIR DSV41_INSTANCE_
 
 # Shared by the host watchdog, cutover checks and the in-container router.
 : "${DSV41_SWA_BOUNDED_REPLAY:=0}"
-: "${DSV41_LB_MODE:=internal}"
+: "${DSV41_LB_MODE=internal}"
+case "$DSV41_LB_MODE" in
+  external|internal) ;;
+  *) echo "Invalid DSV41_LB_MODE, use external or internal" >&2; exit 1 ;;
+esac
 DSV41_DRAIN_FILE="$DSV41_PID_DIR/$DSV41_INSTANCE_ID.drain"
 export DSV41_DRAIN_FILE DSV41_LB_MODE DSV41_SWA_BOUNDED_REPLAY
 

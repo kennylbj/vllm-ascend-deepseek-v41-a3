@@ -265,6 +265,8 @@ class ProxyTest(unittest.TestCase):
                     async with s.post(h.base + "/v1/completions", json=BODY) as resp:
                         self.assertIn(b"first", await resp.content.readany())
                         drain.touch()
+                        async with s.get(h.base + "/router/ready") as check:
+                            self.assertEqual(check.status, 200)
                         for path in ("/health", "/router/drained"):
                             async with s.get(h.base + path) as check:
                                 self.assertEqual(check.status, 503)
@@ -281,6 +283,8 @@ class ProxyTest(unittest.TestCase):
                     self.assertTrue(h.router.draining())
                     ready.write_text("pool2")
                     self.assertTrue(h.router.draining())
+                    async with s.get(h.base + "/router/ready") as check:
+                        self.assertEqual(check.status, 503)
         with tempfile.TemporaryDirectory() as tmp:
             run(go(pathlib.Path(tmp)))
 

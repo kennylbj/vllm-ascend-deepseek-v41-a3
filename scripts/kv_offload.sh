@@ -23,6 +23,18 @@ dsv41_kv_error() {
   return 1
 }
 
+# Keep inspection, teardown and dry runs available for recovery.
+dsv41_require_profile() {
+  [ "$DSV41_RUNTIME" = docker ] || return 0
+  if [ "$DSV41_LB_MODE" != external ] || [ "$DSV41_KV_OFFLOAD" != 1 ]; then
+    if [ "${DSV41_ALLOW_REDUCED_PROFILE:-0}" != 1 ]; then
+      dsv41_kv_error "Docker requires external routing and KV offload. Confirm contingency with DSV41_ALLOW_REDUCED_PROFILE=1."
+      return 1
+    fi
+    echo "WARNING: reduced profile. Full cross-rank acceptance unavailable." >&2
+  fi
+}
+
 dsv41_kv_validate() {
   local port event_base
   case "$DSV41_SWA_BOUNDED_REPLAY" in

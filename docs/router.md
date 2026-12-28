@@ -8,7 +8,7 @@ DP4 下四个 EngineCore 的 **本地 KV cache 互相独立**。默认的 `--dat
 由路由器根据每个 rank 的 **KV cache block 事件**把相同前缀的请求粘到同一 rank。
 这是可选的生产路由模式，也是生产配置使用的模式。
 
-> 不启用时保持 `DSV41_LB_MODE=internal`，行为与早期单端口 DP 完全一致。
+> Docker 生产使用 `DSV41_LB_MODE=external`。退回 `internal` 前须按[运维流程](offline-deployment.md#更新服务参数)排空停机，并显式设置 `DSV41_ALLOW_REDUCED_PROFILE=1`。
 
 ## 1. 拓扑与端口
 
@@ -68,7 +68,7 @@ STATUS=1 bash scripts/serve.sh
 5. 健康检查仍以 `http://127.0.0.1:8021/health` 为准。router 在**所有 rank 都
    健康**、未排空且启用的池仍匹配时返回 200。
 
-排空标记存在、池就绪文件消失或被替换时，`/health` 和新推理请求返回 503。`/router/drained` 仅在排空中且已接收的请求全部结束后返回 200，计数覆盖读取请求体、分词和流式输出。`/router/stats` 提供 `draining` 和 `replay_tokens`。排空只约束经 router 进入的流量，必须限制直连端口。
+排空标记存在、池就绪文件消失或被替换时，`/health` 和新推理请求返回 503。`/router/ready` 检查 rank 和池代际，排空时也可以返回 200，仅供本机恢复使用，禁止用作入口健康检查。`/router/drained` 仅在排空中且已接收的请求全部结束后返回 200，计数覆盖读取请求体、分词和流式输出。`/router/stats` 提供 `draining` 和 `replay_tokens`。排空只约束经 router 进入的流量，必须限制直连端口。
 
 `DSV41_SWA_BOUNDED_REPLAY` 默认为 `0`。另行验收 `1` 时，重放层可能不发窗口缓存事件。router 在匹配所有已观察组后再扣减 128 token（按块向上取整）。该值用于选路，真实命中以引擎指标为准。切换须重建池和 worker。
 
@@ -190,7 +190,7 @@ curl --noproxy '*' http://127.0.0.1:8021/health
 
 # 路由统计；配置了 API key 后必须带 Bearer
 curl --noproxy '*' http://127.0.0.1:8021/router/stats \
-  -H "Authorization: Bearer $DSV41_API_KEY"
+  -H @- <<< "Authorization: Bearer ${DSV41_ROUTER_STATS_TOKEN:-$DSV41_API_KEY}"
 ```
 
 返回示例（以两个 rank 为例，数值仅为示意）：
@@ -255,7 +255,7 @@ curl --noproxy '*' http://127.0.0.1:8021/router/stats \
 | `kv_usage` / `waiting` 一直是 `null` | `/metrics` 没抓到或指标名不符 | `curl :8022/metrics` 看是否含 `vllm:kv_cache_usage_perc` 与 `vllm:num_requests_waiting`；`router.log` 有 warning |
 | `router.log` 出现 `stale connection ... retrying same rank` | 复用了被 uvicorn（5 s）关掉的 keep-alive 连接 | 已用 4 s keep-alive + 同 rank 重试，偶发无需处理 |
 | 新策略表现不如预期 | 打分参数不适合当前负载 | `DSV41_ROUTER_POLICY=legacy ROUTER_RESTART=1 bash scripts/serve.sh`（只重启 router，约 1 s） |
-| 想完全回退到 vLLM 内置 DP 均衡 | 不需要前缀亲和 | `DSV41_LB_MODE=internal` + `STOP=1 bash scripts/serve.sh` 后重启 |
+| 想完全回退到 vLLM 内置 DP 均衡 | 不需要前缀亲和 | 按[运维流程](offline-deployment.md#更新服务参数)排空后再切换 `internal`，Docker 须确认降级 |
 
 router 只做转发，不修改返回体；上游 401/404/429 等状态码和 SSE 流会原样透传。
 API key 仍由各 rank 的 `VLLM_API_KEY` 校验，router 会把客户端的 `Authorization`

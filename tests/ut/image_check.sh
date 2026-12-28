@@ -94,3 +94,5 @@ kill -0 "$pid"
 dsv41_kv_capacity 0
 if dsv41_kv_capacity 128; then exit 1; fi
 echo 'Loopback MetaService passed'
+
+python3 -m tests.ut.cutover_http

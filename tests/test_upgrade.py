@@ -118,6 +118,53 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(cases[0][1].split()[:2], cases[1][1].split()[:2])
         self.assertNotEqual(cases[0][1].split()[1], cases[2][1].split()[1])
 
+    def test_reuse_thresholds_and_edit_boundaries(self):
+        for replay in ("0", "1"):
+            env = dict(DSV41_SWA_BOUNDED_REPLAY=replay)
+            margin = 4096 + 128 + int(replay) * 128
+            for label, shared, percent, floor in (
+                    ("local", 70000, 90, 63000), ("remote", 70000, 80, 56000),
+                    ("tail edit", 63000, 80, 63000 - margin),
+                    ("middle edit", 35000, 80, 35000 - margin),
+                    ("follow-up", 69900, 90, 62910)):
+                acceptance.verify_reuse(label, floor, 70000, shared, percent, env)
+                for bad in (None, 0, 128, floor - 1, shared + 1):
+                    with self.assertRaises(RuntimeError):
+                        acceptance.verify_reuse(label, bad, 70000, shared, percent, env)
+        self.assertEqual(acceptance.common_prefix([1, 2, 3], [1, 2, 4]), 2)
+        self.assertEqual(acceptance.common_prefix([1, 2], [1, 2, 3]), 2)
+
+    def test_credential_permissions_checked_before_sourcing(self):
+        import shutil
+        from test_container import ROOT, clean_env, run
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "config").mkdir()
+            script = root / "scripts/common.sh"
+            shutil.copyfile(ROOT / "scripts/common.sh", script)
+            for name in ("dsv41.env", "dsv41.local.env"):
+                path = root / "config" / name
+                path.write_text("echo fixture-loaded\n")
+                path.chmod(0o644)
+                result = run(["bash", str(script)], clean_env())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("fixture-loaded", result.stdout)
+                self.assertIn("0600", result.stderr)
+                for mode in (0o600, 0o400):
+                    path.chmod(mode)
+                    result = run(["bash", str(script)], clean_env())
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("fixture-loaded", result.stdout)
+                target = root / "target"
+                path.rename(target)
+                path.symlink_to(target)
+                result = run(["bash", str(script)], clean_env())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("fixture-loaded", result.stdout)
+                path.unlink()
+                target.unlink()
+
     def test_probe_closes_on_error(self):
         store = Mock()
         store.init.return_value = store.put.return_value = 0

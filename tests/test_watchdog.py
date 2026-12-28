@@ -18,7 +18,7 @@ class WatchdogTests(unittest.TestCase):
     def test_drain_precedes_stop(self):
         result = self.simulate("""
 dsv41_find_router_pid() { echo 123; }
-curl() { test -f "$DSV41_DRAIN_FILE" || exit 12; echo drained; }
+probe_ok() { test -f "$DSV41_DRAIN_FILE" || exit 12; echo drained; }
 stop_router() { echo router; }
 dsv41_find_serve_pid() { echo 987; }
 kill() { echo "signal $1"; return 1; }
@@ -35,6 +35,7 @@ dsv41_find_serve_pid() { echo 987; }
 nohup() { :; }
 pool_healthy() { return 0; }
 ranks_ready() { return 0; }
+probe_ok() { return 0; }
 is_healthy() { [ ! -e "$DSV41_DRAIN_FILE" ]; }
 bash() {
   if [ "$2" = up ]; then return 0; fi
@@ -49,6 +50,60 @@ probe_status=0
 start_service && test ! -e "$DSV41_DRAIN_FILE"
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_failed_invalidation_stops_router(self):
+        for failure in ("touch", "rm", "both"):
+            result = self.simulate("failure=" + failure + """
+pool_healthy() { return 1; }
+sleep() { :; }
+touch() { echo barrier; test "$failure" = rm; }
+rm() { echo invalidate; test "$failure" = touch; }
+stop_router() { echo closed; }
+stop_service() { exit 12; }
+run_loop
+""")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["barrier", "invalidate", "closed"])
+
+    def test_resume_requires_all_services_before_and_after_decode(self):
+        result = self.simulate("""
+touch "$DSV41_DRAIN_FILE"
+pool_healthy() { [ "$fail" != pool ] || [ "$phase" = before ]; }
+bash() { phase=after; }
+probe_ok() {
+  [ "$phase" = before ] || [[ "$1" != *"$fail"* ]]
+}
+for fail in :8020/health :8024/health /router/ready /router/drained pool :8021/health; do
+  phase=before
+  if resume_service; then exit 12; fi
+  [ -e "$DSV41_DRAIN_FILE" ] || exit 13
+done
+fail=no-failure
+phase=before
+resume_service && test ! -e "$DSV41_DRAIN_FILE"
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_docker_restart_cannot_replace_owner(self):
+        result = self.simulate("""
+cmd_stop() { exit 12; }
+cmd_start() { exit 13; }
+cmd_restart
+""")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("drain-stop", result.stderr)
+
+    def test_attach_rejects_stale_engine(self):
+        result = self.simulate("""
+pool_healthy() { return 0; }
+is_healthy() { return 0; }
+bash() { [ "$2" = runtime-check ] || exit 11; return 1; }
+drain_router() { echo drained; }
+sleep() { exit 12; }
+run_loop
+""")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout.strip(), "drained")
 
     def test_bounded_drain(self):
         result = self.simulate("""

@@ -86,6 +86,41 @@ echo 'memcache_total_capacity_bytes{medium="dram"}' "$n"
         self.assertFalse(self.sidecar.exists())
         self.assertFalse((self.conf.parent / "ready").exists())
 
+    def test_uncertain_inspection_never_tears_down_pool(self):
+        self.assert_ok(self.container())
+        for action in ("down", "recreate"):
+            result = self.container(action, MOCK_INSPECT_FAIL="dsv41-test")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Cannot inspect existing", result.stderr)
+            self.assertTrue(self.provider.exists() and self.sidecar.exists())
+        self.assertNotIn("stop -t", self.calls.read_text())
+        self.assertNotEqual(self.container("down", MOCK_STOP_STUCK="1").returncode, 0)
+        self.assertNotEqual(self.container("down", MOCK_RECHECK_FAIL="1").returncode, 0)
+        for member in (self.provider, self.sidecar):
+            self.assertNotEqual(self.container("down", MOCK_INSPECT_FAIL=member.name).returncode, 0)
+            self.assertNotEqual(self.container("down", MOCK_OWNER_FAIL=member.name).returncode, 0)
+        self.assertNotIn("stop -t 30 dsv41-test-mmc", self.calls.read_text())
+        self.assertTrue(self.provider.exists() and self.sidecar.exists())
+        self.assert_ok(self.container("recreate"))
+        self.assert_ok(self.container("pool-health"))
+
+    def test_missing_container_requires_confirmed_inventory(self):
+        self.assertNotEqual(self.container("down", MOCK_LIST_FAIL="1").returncode, 0)
+        self.assert_ok(self.container("down"))
+
+    def test_profile_validation(self):
+        command = ["bash", str(ROOT / "scripts/serve.sh")]
+        for mode in ("", "bad", "External"):
+            result = run(command + ["print-args"], dict(self.env, DSV41_LB_MODE=mode))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Invalid DSV41_LB_MODE", result.stderr)
+        for mode, pool in (("internal", "1"), ("external", "0")):
+            env = dict(self.env, DSV41_LB_MODE=mode, DSV41_KV_OFFLOAD=pool)
+            for cmd in (command, ["bash", str(ROOT / "scripts/run_check.sh"), "acceptance"]):
+                result = run(cmd, env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("DSV41_ALLOW_REDUCED_PROFILE", result.stderr)
+
     def test_occupied_port_fails_before_start(self):
         result = self.container(MOCK_BUSY="1")
         self.assertNotEqual(result.returncode, 0)
@@ -104,7 +139,7 @@ echo 'memcache_total_capacity_bytes{medium="dram"}' "$n"
         result = self.container()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("归属、镜像或配置不匹配", result.stderr)
-        self.assert_ok(self.container("down"))
+        self.assertNotEqual(self.container("down").returncode, 0)
         self.assertTrue(self.sidecar.exists())
 
     def test_failed_start_only_removes_new_main(self):
@@ -178,7 +213,7 @@ exit 0
 """)
         command = ["bash", str(script), "print-args"]
         env = dict(self.env, DSV41_ROOTFS="/", DSV41_IN_CONTAINER="1", DSV41_ALLOW_MULTI="1",
-                   DSV41_CANN_HOME=str(cann), DSV41_PYTHONHOME=str(self.base), DSV41_API_KEY="secret-no-print", VLLM_API_KEY="stale")
+                   DSV41_CANN_HOME=str(cann), DSV41_ALLOW_REDUCED_PROFILE="1", DSV41_PYTHONHOME=str(self.base), DSV41_API_KEY="secret-no-print", VLLM_API_KEY="stale")
         for key in ("", "change-me-to-a-long-random-string"):
             denied = run(command[:2], dict(env, DSV41_API_KEY=key))
             self.assertNotEqual(denied.returncode, 0)

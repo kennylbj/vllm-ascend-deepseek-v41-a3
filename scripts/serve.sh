@@ -251,6 +251,8 @@ case "${1:-}" in
   fingerprint) cache_identity; exit 0 ;;
 esac
 
+dsv41_require_profile
+
 # ---- container runtime hand-off ----------------------------------------------
 # Everything below needs the image's Python / CANN, so with DSV41_RUNTIME=docker
 # it runs inside the container (no-op on the native runtime or when already inside).

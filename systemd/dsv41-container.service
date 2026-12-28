@@ -9,7 +9,8 @@ Requires=docker.service
 # Brings the container up (idempotent, re-applies patches) and starts the
 # watchdog, which then (re)starts vLLM inside the container and keeps it healthy.
 # Stopping the unit stops only the watchdog: the container and the model keep
-# running. Use `bash scripts/kill_vllm.sh` / `container.sh down` to stop those.
+# running. Close ingress, stop this unit, then use `make drain-stop` and
+# `make container-down` with the original settings before changing the group.
 Type=simple
 User=root
 WorkingDirectory=/opt/vllm-ascend-deepseek-v41-a3

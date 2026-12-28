@@ -10,6 +10,7 @@ case "$1" in
   checkpoint) exec python3 "$SELF_DIR/checkpoint.py" "$DSV41_MODEL" "$DSV41_RESULTS/x0ken0-1214.pin" --full ;;
   smoke) exec python3 "$DSV41_PROJECT_ROOT/tests/smoke_test.py" ;;
   acceptance|runtime-check)
+    dsv41_require_profile
     if [ "$DSV41_RUNTIME" = docker ]; then
       DSV41_EXPECTED_CACHE_ID=$(bash "$SELF_DIR/serve.sh" fingerprint)
       export DSV41_EXPECTED_CACHE_ID
