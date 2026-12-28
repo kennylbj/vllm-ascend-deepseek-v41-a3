@@ -196,7 +196,7 @@ API key、磁盘与代理环境。失败项会给出对应修复入口；建议�
 | `--engram-config` | `cpu_offload`, `dp_shared_memory` | 24 heads 不能整除 16 die |
 | `--additional-config` | CPU binding / 共享专家多流 / 关 npugraph_ex | 见下 |
 | `--prefix-cache-retention-interval` | 4096（`DSV41_PREFIX_CACHE_RETENTION_INTERVAL`） | 滑窗检查点保留间隔 |
-| `--no-swa-bounded-replay` | on | 关闭上游默认开启的有界重放 |
+| `DSV41_SWA_BOUNDED_REPLAY` | 0 | 显式传 `--no-swa-bounded-replay`。设为 1 会启用重放，仅供整组重建后单独验收 |
 | `HCCL_OP_EXPANSION_MODE` | AIV | 集合通信展开从 HOST 下沉到 Vector Core |
 | `HCCL_BUFFSIZE` | 1024 | HCCL 缓冲（MB） |
 
@@ -275,6 +275,8 @@ python3 scripts/bench_dual.py --concurrency 2,4,8,16,32
 ---
 
 ## 8. 生产托管（watchdog）
+
+本节的手动命令和 `dsv41-watchdog.service` 用于原生环境。Docker 生产使用 [dsv41-container.service](offline-deployment.md#82-systemd推荐开机自启)，只启用一个前台 watchdog。启动前按[切换方案](upgrade-v0.35.0rc1-plan.md#7-single-cutover-with-rollback)完成 `make runtime-check` 和全部验收。
 
 ```bash
 bash scripts/watchdog.sh start

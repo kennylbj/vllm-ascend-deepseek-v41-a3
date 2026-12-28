@@ -44,7 +44,7 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 | 16 | 1038.8 | 1084.7 |
 | 32 | 1831.6 | **2253.4** |
 
-单前缀是同一热 prompt；双前缀用 `scripts/bench_dual.py` 让两个长前缀分别落到
+单前缀是同一热 prompt；历史双前缀用 `scripts/bench_dual.py --prefixes 2 --dp 2` 让两个长前缀分别落到
 两个 DP rank，更接近 DP2 实际并发能力。8K→1024 双前缀 @c16 实测约 1.34k tok/s；
 完整表和方法见 [`docs/performance.md`](docs/performance.md)。
 
@@ -106,7 +106,7 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 │   ├── analyze_serve_log.py     # serve 日志分析（停顿 / lockstep / KV），只读
 │   ├── bench_2k.py              # 2K prompt 吞吐（单前缀）
 │   ├── bench_8k.py              # 8K prompt + 接受率（单前缀）
-│   ├── bench_dual.py            # 双前缀 DP2 并发吞吐
+│   ├── bench_dual.py            # 多前缀并发吞吐，默认 DP4
 │   └── patches/                 # 补丁权威副本
 ├── systemd/                     # 可选 systemd 单元（含 dsv41-container.service）
 ├── tests/
@@ -143,8 +143,8 @@ curl --noproxy '*' http://127.0.0.1:8021/v1/chat/completions \
 
 ## 重要提示
 
-- **鉴权**：`DSV41_API_KEY` 为空时服务不带鉴权，脚本会显式警告；请设置强随机
-  key，并仅在可信网络内使用。
+- **鉴权** 通过 `DSV41_API_KEY` 配置强随机密钥。Docker 对外服务拒绝空值与示例密钥。服务进程通过环境读取，限制宿主、Docker 和配置文件访问。
+- **切换** 保持 `DSV41_SWA_BOUNDED_REPLAY=0`。如需单独验收重放，必须先整组停机并重建池。对外开放前执行 `make runtime-check` 和完整验收。
 - **权重路径**：不要随意改动模型目录。vLLM 编译缓存与模型路径相关，改路径等价于
   一次完整的冷启动。
 - **NFS 上的权重**：大模型在 NFS 上并发 mmap 可能触发 page-lock 卡死（worker 进入
@@ -173,5 +173,5 @@ curl --noproxy '*' http://127.0.0.1:8021/v1/chat/completions \
 本仓库以 **Apache-2.0** 发布。补丁修改的文件来自
 [vLLM](https://github.com/vllm-project/vllm) 与
 [vLLM Ascend](https://github.com/vllm-project/vllm-ascend)（Apache-2.0）。
-模型权重由 Eco-Tech 发布（模型卡片标注 MIT License），本仓库不分发权重。
+生产使用 [x0ken0 1214 W4A8](https://modelscope.cn/models/x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend)，本仓库不分发权重。
 完整声明见 [`NOTICE`](NOTICE)。

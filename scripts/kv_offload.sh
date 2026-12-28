@@ -25,6 +25,10 @@ dsv41_kv_error() {
 
 dsv41_kv_validate() {
   local port event_base
+  case "$DSV41_SWA_BOUNDED_REPLAY" in
+    0|1) ;;
+    *) dsv41_kv_error "Invalid DSV41_SWA_BOUNDED_REPLAY, use 0 or 1"; return 1 ;;
+  esac
   case "$DSV41_KV_OFFLOAD" in
     0) return 0 ;;
     1) ;;
@@ -108,7 +112,9 @@ dsv41_kv_configs_match() {
 }
 
 dsv41_kv_fingerprint() {
-  { printf '%s\n' "$DSV41_RELEASE_ID" "$DSV41_INSTANCE_ID" "$(dsv41_kv_config_dir)"
+  { printf '%s\n' "$DSV41_RELEASE_ID" "$DSV41_INSTANCE_ID" "$(dsv41_kv_config_dir)" \
+      "$DSV41_SWA_BOUNDED_REPLAY" "${DSV41_SPEC_TOKENS:-5}" "${DSV41_PREFIX_CACHE_RETENTION_INTERVAL:-4096}" \
+      "$DSV41_DP" "$DSV41_TP" "${DSV41_BLOCK_SIZE:-128}"
     dsv41_kv_meta_config
     dsv41_kv_local_config
     dsv41_kv_local_config "$DSV41_KV_POOL_GIB"

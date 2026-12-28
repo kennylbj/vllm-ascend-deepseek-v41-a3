@@ -27,7 +27,7 @@ import statistics
 import time
 
 import aiohttp
-from stream_metrics import one_request
+from stream_metrics import one_request, report, stable_snapshot
 
 PARAGRAPH = (
     "Transformer架构的核心是自注意力机制。对于输入序列X，通过可学习的权重矩阵W_Q、W_K、W_V"
@@ -40,7 +40,7 @@ PARAGRAPH = (
 
 
 async def run_level(base_url: str, model: str, prompt: str, max_tokens: int, concurrency: int,
-                    headers: dict, repeats: int) -> dict:
+                    headers: dict, repeats: int, dp: int) -> dict:
     payload = {
         "model": model,
         "prompt": prompt,
@@ -54,16 +54,15 @@ async def run_level(base_url: str, model: str, prompt: str, max_tokens: int, con
     aggregates, streams, ttfts = [], [], []
     async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
         for _ in range(repeats):
+            before = await stable_snapshot(session, base_url, dp)
             started = time.perf_counter()
             results = await asyncio.gather(
                 *[one_request(session, url, payload) for _ in range(concurrency)]
             )
             wall = time.perf_counter() - started
+            report(before, await stable_snapshot(session, base_url, dp, before, len(results)))
             print("cached prompt tokens", sum(r["cached"] for r in results))
-            ok = [r for r in results if "error" not in r]
-            if not ok:
-                err = next((r["error"] for r in results if "error" in r), "unknown")
-                raise RuntimeError(err)
+            ok = results
             total_tokens = sum(r["tokens"] for r in ok)
             aggregates.append(total_tokens / wall)
             streams.append(statistics.median(r["decode_tps"] for r in ok))
@@ -87,6 +86,7 @@ async def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--prompt-repeat", type=int, default=3, help="≈2K tokens at repeat=3")
     parser.add_argument("--repeats", type=int, default=3, help="repetitions per level (median)")
+    parser.add_argument("--dp", type=int, default=int(os.environ.get("DSV41_DP", "4")))
     args = parser.parse_args()
 
     prompt = PARAGRAPH * args.prompt_repeat
@@ -100,7 +100,7 @@ async def main() -> None:
 
     rows = []
     for level in levels:
-        row = await run_level(args.base_url, args.model, prompt, args.max_tokens, level, headers, args.repeats)
+        row = await run_level(args.base_url, args.model, prompt, args.max_tokens, level, headers, args.repeats, args.dp)
         rows.append(row)
         print(f"concurrency {level:>3}: aggregate {row['aggregate']:8.1f} tok/s | "
               f"stream {row['stream']:6.1f} tok/s | TTFT {row['ttft'] * 1000:7.1f} ms")

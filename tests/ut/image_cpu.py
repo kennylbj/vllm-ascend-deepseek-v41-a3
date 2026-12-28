@@ -29,12 +29,15 @@ class ImageTest(unittest.TestCase):
         quant = parser._option_string_actions["--quantization"]
         if quant.choices is not None and "ascend" not in quant.choices:
             quant.choices = [*quant.choices, "ascend"]
-        for state in ("0", "1"):
+        for state, replay in (("0", "0"), ("0", "1"), ("1", "0"), ("1", "1")):
             env = dict(os.environ, DSV41_RUNTIME="docker", DSV41_KV_OFFLOAD=state,
+                       DSV41_SWA_BOUNDED_REPLAY=replay,
+                       DSV41_EXTRA_SERVE_ARGS="--disable-uvicorn-access-log --enable-request-id-headers",
                        DSV41_MODEL="/metadata", DSV41_LB_MODE="external", DSV41_API_KEY="redact-check")
             argv = subprocess.check_output(["bash", "scripts/serve.sh", "print-args"],
                                            env=env, text=True).splitlines()
             self.assertNotIn("redact-check", argv)
+            self.assertNotIn("--api-key", argv)
             try:
                 args = parser.parse_args(argv[1:])
             except SystemExit as exc:
@@ -43,10 +46,29 @@ class ImageTest(unittest.TestCase):
             self.assertEqual((args.data_parallel_size, args.tensor_parallel_size), (4, 4))
             self.assertEqual(args.max_num_batched_tokens, 4096)
             self.assertEqual(args.prefix_cache_retention_interval, 4096)
-            self.assertFalse(args.swa_bounded_replay)
+            self.assertEqual(args.swa_bounded_replay, replay == "1")
             self.assertEqual(args.kv_transfer_config is not None, state == "1")
             self.assertFalse(args.additional_config["multistream_engram_overlap"])
             self.assertEqual(args.speculative_config["method"], "dspark")
+
+    def test_env_auth(self):
+        from unittest.mock import patch
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from vllm.entrypoints.serve.middleware.register import init_entrypoints_middleware
+
+        app = FastAPI()
+        app.get("/v1/models")(lambda: {"data": []})
+        args = SimpleNamespace(api_key=None, allowed_origins=[], allow_credentials=False,
+                               allowed_methods=[], allowed_headers=[], enable_request_id_headers=False,
+                               middleware=[])
+        with patch.dict(os.environ, VLLM_API_KEY="offline-fixture"):
+            init_entrypoints_middleware(args, app, ())
+        with TestClient(app) as client:
+            self.assertEqual(client.get("/v1/models").status_code, 401)
+            for key, status in (("stale", 401), ("offline-fixture", 200)):
+                headers = {"Authorization": "Bearer " + key}
+                self.assertEqual(client.get("/v1/models", headers=headers).status_code, status)
 
     def test_event_wire(self):
         import msgspec

@@ -12,6 +12,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Rebase lookup fault handling and metrics. Preserve effort budgets and tools-only developer turns, protect caller context, use native literal token handling and format the expert map on CPU.
 - Align router tokenization and update streaming, DSpark metrics and acceptance probes. See [cutover and rollback](docs/upgrade-v0.35.0rc1-plan.md).
 
+- Keep credentials out of launcher arguments, restrict extra options and recheck host capacity before every Docker load.
+- Gate pool recovery on stream drain and per-worker DSpark evidence. Bound retries, supervise the watchdog in the foreground and verify cache retrieval against changed records and cold controls.
+- Add `DSV41_SWA_BOUNDED_REPLAY` (default `0`), distinct compile caches, pool compatibility checks and DP4 per-rank benchmarks. See [offline results](docs/v035-offline-results.md).
+
 ## Previous v0.34.0rc1 baseline
 
 Upgrade to **vLLM Ascend v0.34.0rc1** (`f76408ca5`) with vLLM v0.34.0 (`62d4bc3`),

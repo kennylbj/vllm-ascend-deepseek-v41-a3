@@ -97,6 +97,12 @@ export DSV41_API_KEY DSV41_SERVE_PID_FILE DSV41_WATCHDOG_PID_FILE DSV41_ROUTER_P
 export DSV41_DP_BASE_PORT DSV41_DP_SUPERVISOR_PORT
 export DSV41_RUNTIME DSV41_IMAGE DSV41_CONTAINER DSV41_STATE_DIR DSV41_INSTANCE_ID
 
+# Shared by the host watchdog, cutover checks and the in-container router.
+: "${DSV41_SWA_BOUNDED_REPLAY:=0}"
+: "${DSV41_LB_MODE:=internal}"
+DSV41_DRAIN_FILE="$DSV41_PID_DIR/$DSV41_INSTANCE_ID.drain"
+export DSV41_DRAIN_FILE DSV41_LB_MODE DSV41_SWA_BOUNDED_REPLAY
+
 # ---- helpers ---------------------------------------------------------------
 
 # Health checks and local API calls must never go through a corporate proxy.

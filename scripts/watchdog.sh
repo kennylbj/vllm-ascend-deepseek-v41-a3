@@ -9,7 +9,8 @@
 #   * Process gone → restart immediately.
 #   * Server dies during startup (missing model/rootfs, port conflict) →
 #     fail fast instead of waiting the full STARTUP_TIMEOUT.
-#   * Restart failing → cool down FAILURE_COOLDOWN seconds and retry forever.
+#   * Ordinary restart failure → cool down before retrying.
+#   * Pool recovery → two attempts per outage, then exit with ingress closed.
 #
 # Usage:
 #   bash scripts/watchdog.sh start     # background watchdog
@@ -39,6 +40,8 @@ dsv41_unset_proxy
 : "${DSV41_STARTUP_POLL:=15}"
 : "${DSV41_STARTUP_FAIL_FAST:=120}"
 : "${DSV41_FAILURE_COOLDOWN:=120}"
+: "${DSV41_DRAIN_TIMEOUT:=120}"
+: "${DSV41_RECOVERY_STABLE_SECONDS:=600}"
 : "${DSV41_MAX_LOG_SIZE:=10485760}"
 : "${DSV41_MAX_LOG_KEEP:=5}"
 
@@ -109,11 +112,19 @@ start_service() {
       return 1
     fi
   fi
+  if [ "$DSV41_RUNTIME" = docker ] && [ "$DSV41_LB_MODE" = external ]; then
+    touch "$DSV41_DRAIN_FILE" || return 1
+  fi
   log "启动服务: bash $SERVE_SCRIPT (端口 $DSV41_PORT)"
-  nohup bash "$SERVE_SCRIPT" >> "$LOG_FILE" 2>&1 &
+  nohup bash "$SERVE_SCRIPT" 8>&- >> "$LOG_FILE" 2>&1 &
 
   local waited=0 pid no_process_since=0
   while [ "$waited" -lt "$DSV41_STARTUP_TIMEOUT" ]; do
+    if [ "$DSV41_RUNTIME" = docker ] && [ "$DSV41_LB_MODE" = external ] &&
+       [ -e "$DSV41_DRAIN_FILE" ] && ranks_ready; then
+      pool_healthy && bash "$SELF_DIR/run_check.sh" runtime-check && pool_healthy || return 1
+      rm -f "$DSV41_DRAIN_FILE" || return 1
+    fi
     if is_healthy; then
       pid=$(dsv41_find_serve_pid || true)
       log "服务已就绪 (pid=${pid:-unknown}, 等待 ${waited}s)"
@@ -159,8 +170,36 @@ stop_router() {
   rm -f "$DSV41_ROUTER_PID_FILE"
 }
 
+ranks_ready() {
+  local port
+  for ((port=DSV41_DP_BASE_PORT; port<DSV41_DP_BASE_PORT+DSV41_DP; port++)); do
+    curl -fsS --noproxy '*' --max-time 3 -o /dev/null "http://127.0.0.1:$port/health" 2>/dev/null || return 1
+  done
+}
+
+drain_router() {
+  [ "$DSV41_LB_MODE" = external ] || return 0
+  if ! touch "$DSV41_DRAIN_FILE"; then
+    log "Cannot publish drain marker, closing router immediately"
+    stop_router
+    return 1
+  fi
+  dsv41_find_router_pid >/dev/null || return 0
+  local deadline=$((SECONDS + DSV41_DRAIN_TIMEOUT))
+  while (( SECONDS < deadline )); do
+    curl -fs --noproxy '*' --max-time 2 -o /dev/null \
+      "http://127.0.0.1:$DSV41_PORT/router/drained" && return 0
+    sleep 1
+  done
+  log "Router drain deadline reached, stopping remaining requests"
+}
+
 stop_service() {
   local pid
+  if [ "$DSV41_RUNTIME" = docker ]; then
+    drain_router || return 1
+    stop_router
+  fi
   pid=$(dsv41_find_serve_pid || true)
   if [ -n "$pid" ]; then
     log "停止服务 pid=$pid"
@@ -171,39 +210,47 @@ stop_service() {
       sleep 2
     done
   fi
-  stop_router
+  if [ "$DSV41_RUNTIME" != docker ]; then stop_router; fi
   dsv41_cleanup_residual
 }
 
 restart_service() {
-  stop_service
+  stop_service || return 1
   start_service
 }
 
 # ---- main loop -------------------------------------------------------------
 run_loop() {
   log "watchdog 启动 (port=$DSV41_PORT, health=$HEALTH_URL, interval=${DSV41_CHECK_INTERVAL}s, grace=${DSV41_GRACE_PERIOD}s)"
-  local unhealthy_since=0 ever_healthy=0 pool_attempts=0
+  local unhealthy_since=0 ever_healthy=0 pool_attempts=0 recovering=0 healthy_since=-1
   while true; do
     rotate_log
-    # A brief scrape timeout should not force a full model reload.
-    if ! pool_healthy && ! (sleep 3 && pool_healthy); then
-      log "Standalone Memcache unavailable. Stopping workers before pool recovery."
-      rm -f "$DSV41_RESULTS/kv/$DSV41_CONTAINER/ready"
-      stop_service
-      pool_attempts=$((pool_attempts + 1))
-      if [ "$pool_attempts" -gt 2 ]; then
+    if [ "$recovering" = 1 ] || { ! pool_healthy && ! (sleep 3 && pool_healthy); }; then
+      log "Standalone Memcache unavailable. Draining before pool recovery."
+      healthy_since=-1
+      recovering=1
+      rm -f "$DSV41_RESULTS/kv/$DSV41_CONTAINER/ready" || return 1
+      stop_service || return 1
+      bash "$SELF_DIR/container.sh" down || return 1
+      if [ "$pool_attempts" -ge 2 ]; then
         log "Pool recovery exhausted. Keep ingress closed and roll back."
         return 1
       fi
-      if bash "$SELF_DIR/container.sh" down && start_service; then
+      pool_attempts=$((pool_attempts + 1))
+      if start_service; then
         log "Standalone pool and workers recovered"
+        recovering=0
+        unhealthy_since=0
       else
         sleep "$DSV41_FAILURE_COOLDOWN"
       fi
       continue
     fi
     if is_healthy; then
+      if (( healthy_since < 0 )); then healthy_since=$SECONDS; fi
+      if (( SECONDS - healthy_since >= DSV41_RECOVERY_STABLE_SECONDS )); then
+        pool_attempts=0
+      fi
       [ "$unhealthy_since" -ne 0 ] && log "服务恢复健康"
       unhealthy_since=0
       ever_healthy=1
@@ -211,6 +258,7 @@ run_loop() {
       continue
     fi
 
+    healthy_since=-1
     local pid
     pid=$(dsv41_find_serve_pid || true)
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -307,11 +355,23 @@ cmd_restart() {
   echo "⚠ 服务尚未就绪，watchdog 会自动继续等待/重启（查看 $LOG_FILE）"
 }
 
+# Sourcing supports isolated failure-path tests without spawning real services.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 case "${1:-status}" in
   start)   cmd_start ;;
   stop)    cmd_stop ;;
   status)  cmd_status ;;
   restart) cmd_restart ;;
-  run)     run_loop ;;
+  run)
+    if [[ ! "$DSV41_DRAIN_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ||
+          ! "$DSV41_RECOVERY_STABLE_SECONDS" =~ ^[1-9][0-9]{0,5}$ ]]; then
+      log "Drain and recovery intervals must be positive seconds (up to six digits)"
+      exit 1
+    fi
+    exec 8>"$DSV41_WATCHDOG_PID_FILE.lock" || exit 1
+    flock -n 8 || { log "Watchdog already running"; exit 1; }
+    echo "$$" > "$DSV41_WATCHDOG_PID_FILE" || exit 1
+    trap 'rm -f "$DSV41_WATCHDOG_PID_FILE"' EXIT
+    run_loop ;;
   *) echo "用法: $0 {start|stop|status|restart|run}"; exit 1 ;;
 esac

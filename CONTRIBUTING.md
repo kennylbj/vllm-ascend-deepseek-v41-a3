@@ -24,7 +24,7 @@ and the small optimization patch series.
    git diff -- vllm_ascend/<path> > /tmp/new.patch
    ```
 
-4. Replace the relevant file under `scripts/patches/vllm-ascend-v0.34.0rc1/`,
+4. Replace the relevant file under `scripts/patches/vllm-ascend-v0.35.0rc1/`,
    keeping upstream path prefixes (`a/vllm_ascend/...`, `b/vllm_ascend/...`).
 5. Update `series.conf` and `docs/patches.md` if the ordering or rationale
    changes.

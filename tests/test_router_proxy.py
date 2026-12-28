@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+import tempfile
 import sys
 import unittest
 from types import SimpleNamespace
@@ -249,6 +250,49 @@ class ProxyTest(unittest.TestCase):
                     b.metrics_status = 503
                     async with s.get(h.base + "/metrics") as resp:
                         self.assertEqual(resp.status, 503)
+        run(go())
+
+    def test_drain_tracks_stream_and_pool_generation(self):
+        async def go(directory):
+            drain = directory / "drain"
+            ready = directory / "ready"
+            ready.write_text("pool1")
+            a, b = FakeRank(), FakeRank()
+            a.stream_gates = (asyncio.Event(), asyncio.Event())
+            a.stream_gates[0].set()
+            async with Harness([a, b], drain_file=drain, pool_ready=ready) as h:
+                async with aiohttp.ClientSession() as s:
+                    async with s.post(h.base + "/v1/completions", json=BODY) as resp:
+                        self.assertIn(b"first", await resp.content.readany())
+                        drain.touch()
+                        for path in ("/health", "/router/drained"):
+                            async with s.get(h.base + path) as check:
+                                self.assertEqual(check.status, 503)
+                        async with s.post(h.base + "/v1/completions", json=BODY) as refused:
+                            self.assertEqual(refused.status, 503)
+                        self.assertEqual(a.completions + b.completions, 1)
+                        a.stream_gates[1].set()
+                        self.assertIn(b"[DONE]", await resp.read())
+                    async with s.get(h.base + "/router/drained") as check:
+                        self.assertEqual(check.status, 200)
+                    drain.unlink()
+                    self.assertFalse(h.router.draining())
+                    ready.rename(directory / "old")
+                    self.assertTrue(h.router.draining())
+                    ready.write_text("pool2")
+                    self.assertTrue(h.router.draining())
+        with tempfile.TemporaryDirectory() as tmp:
+            run(go(pathlib.Path(tmp)))
+
+    def test_replay_debits_one_window(self):
+        async def go():
+            async with Harness([FakeRank(tokens=512), FakeRank(tokens=512)], replay_tokens=128) as h:
+                from unittest.mock import Mock
+                for rank in h.router.ranks:
+                    rank.matched_blocks = Mock(return_value=3)
+                decision = await h.router.route(SimpleNamespace(headers={}), b'{"prompt":"foo"}')
+                self.assertEqual(decision.uncached_for(0), 256)
+                self.assertEqual((await h.stats())["replay_tokens"], 128)
         run(go())
 
     def test_load_is_booked_until_first_byte_then_released(self) -> None:

@@ -5,7 +5,7 @@ Reports per-step latency, single-stream throughput, aggregate throughput and
 TTFT for 8K-prompt → 512/1024-token generations at several concurrency levels.
 
 Single-stream throughput formula used by the reference run:
-    tokens_per_step = 1 + acceptance_rate * num_speculative_tokens
+    tokens_per_step = 1 + accepted_tokens / draft_steps
     step_ms         = decode_time_ms / num_forward_passes
     stream_tok/s    = (1000 / step_ms) * tokens_per_step
     aggregate       = completed tokens / wall time
@@ -25,10 +25,9 @@ import asyncio
 import os
 import statistics
 import time
-import urllib.request
 
 import aiohttp
-from stream_metrics import counters, interval, one_request
+from stream_metrics import one_request, report, stable_snapshot
 
 PARAGRAPH = (
     "Transformer架构的核心是自注意力机制。对于输入序列X，通过可学习的权重矩阵W_Q、W_K、W_V"
@@ -47,15 +46,8 @@ PARAGRAPH = (
 )
 
 
-def snapshot(base_url, headers):
-    request = urllib.request.Request(base_url.rstrip("/") + "/metrics", headers=headers)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=10) as response:
-        return counters(response.read().decode())
-
-
 async def run_level(base_url: str, model: str, prompt: str, max_tokens: int, concurrency: int,
-                    headers: dict[str, str], spec_tokens: int) -> None:
+                    headers: dict[str, str], dp: int) -> None:
     payload = {
         "model": model,
         "prompt": prompt,
@@ -66,20 +58,16 @@ async def run_level(base_url: str, model: str, prompt: str, max_tokens: int, con
     }
     url = base_url.rstrip("/") + "/v1/completions"
     connector = aiohttp.TCPConnector(limit=concurrency + 4)
-    before = snapshot(base_url, headers)
-    started = time.perf_counter()
     async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
+        before = await stable_snapshot(session, base_url, dp)
+        started = time.perf_counter()
         ok = await asyncio.gather(*[one_request(session, url, payload) for _ in range(concurrency)])
-    elapsed = time.perf_counter() - started
-    # Engines publish speculative counters periodically.
-    for attempt in range(15):
-        try:
-            rate, tokens_per_step = interval(before, snapshot(base_url, headers), spec_tokens)
-            break
-        except ValueError as exc:
-            if attempt == 14 or "empty" not in str(exc):
-                raise
-            await asyncio.sleep(1)
+        elapsed = time.perf_counter() - started
+        after = await stable_snapshot(session, base_url, dp, before, len(ok))
+    summary = report(before, after)
+    if summary is None:
+        raise RuntimeError("No draft tokens observed in benchmark")
+    rate, tokens_per_step = summary
     print(f"  acceptance={rate:.1%} tokens/step={tokens_per_step:.2f} cached={sum(r['cached'] for r in ok)}")
     decode = statistics.median(r["decode"] for r in ok)
     tokens = statistics.median(r["tokens"] for r in ok)
@@ -101,7 +89,9 @@ async def main() -> None:
                         or os.environ.get("API_KEY", "")))
     parser.add_argument("--concurrency", default="1,4,8,16")
     parser.add_argument("--prompt-repeat", type=int, default=11, help="≈8K tokens at repeat=11")
-    parser.add_argument("--spec-tokens", type=int, default=5, help="DSpark K")
+    parser.add_argument("--spec-tokens", type=int, default=int(os.environ.get("DSV41_SPEC_TOKENS", "5")), help="DSpark K")
+    parser.add_argument("--dp", type=int, default=int(os.environ.get("DSV41_DP", "4")))
+    parser.add_argument("--max-tokens", type=int, help="run one output length")
     args = parser.parse_args()
 
     prompt = PARAGRAPH * args.prompt_repeat
@@ -118,10 +108,10 @@ async def main() -> None:
             "model": args.model, "prompt": prompt, "max_tokens": 64,
             "temperature": 0, "stream": True, "stream_options": {"include_usage": True},
         })
-    for max_tokens in (512, 1024):
+    for max_tokens in ([args.max_tokens] if args.max_tokens else (512, 1024)):
         print(f"\n=== 8K prompt → {max_tokens} output ===")
         for level in levels:
-            await run_level(args.base_url, args.model, prompt, max_tokens, level, headers, args.spec_tokens)
+            await run_level(args.base_url, args.model, prompt, max_tokens, level, headers, args.dp)
             await asyncio.sleep(3)
 
 

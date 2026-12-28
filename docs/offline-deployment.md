@@ -106,6 +106,8 @@ vi config/dsv41.local.env
 | `DSV41_RUNTIME` | `docker` | 切换到容器运行时 |
 | `DSV41_IMAGE` | `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3` | 必须与 `docker images` 中一致 |
 | `DSV41_MODEL` | `/data/DeepSeek-V4.1-Flash-1214-w4a8-Ascend` | 以相同路径挂入容器（只读） |
+| `DSV41_SWA_BOUNDED_REPLAY` | `0` | 生产维持关闭。仅在独立验收时设为 `1`，切换前停止整组并清空旧池 |
+| `DSV41_EXTRA_SERVE_ARGS` | 空 | 只接受 `--disable-uvicorn-access-log` 与 `--enable-request-id-headers`，其余参数迁移到专用设置 |
 | `DSV41_API_KEY` | 需要你填 | Docker 对外服务必须启用 Bearer 鉴权，拒绝空值和示例密钥 |
 | `DSV41_STATE_DIR` | `/data/dsv41-v035rc1` | 容器 `/root/.cache`（编译缓存）与 `/root/ascend`（CANN 日志）落在这里 |
 | `DSV41_RESULTS` / `DSV41_LOG_DIR` | `/data/dsv41-v035rc1/logs` | 服务 / router / watchdog 日志 |
@@ -140,7 +142,7 @@ make probe
 make hccl
 ```
 
-`up` 按镜像 ID 创建容器，核对两个 Git 基线，应用并校验五个补丁。随后启动 MetaService 和独立容量提供者。生产配置禁止跳过补丁。启动、探针与 doctor 会核对预先生成的 `$DSV41_RESULTS/x0ken0-1214.pin`。变更存储或文件后需重新执行完整校验。未通过校验必须查明原因，禁止自动替换权重。
+`up` 按镜像 ID 创建容器，核对两个 Git 基线，应用并校验六个补丁。随后启动 MetaService 和独立容量提供者。生产配置禁止跳过补丁。启动、探针与 doctor 会核对预先生成的 `$DSV41_RESULTS/x0ken0-1214.pin`。变更存储或文件后需重新执行完整校验。未通过校验必须查明原因，禁止自动替换权重。
 
 挂载清单（宿主路径存在才挂，缺失的可选项会打印 `⚠ 跳过不存在的挂载源`）：
 
@@ -209,13 +211,15 @@ ss -ltn | grep -E ':(802[0-5]|555[7-9]|5560)\b' || echo "ports free"
 
 ## 7. 首次启动
 
-先前台启动一次，直接看到全部日志（Ctrl-C 可中止）：
+切换时先关闭外部流量，停用 watchdog。按[升级方案](upgrade-v0.35.0rc1-plan.md#7-single-cutover-with-rollback)完成预检后执行 `make serve`。每次加载模型前都会检查主机与可见 cgroup 是否能容纳共享 Engram 和额外预留内存，已分配的池不重复计入。启动参数、补丁、权重清单、HCCL 和镜像共同决定编译缓存目录。首次编译需预留时间和磁盘。
+
+需要前台排障时，先停止后台实例，再执行以下命令。
 
 ```bash
 bash scripts/serve.sh run
 ```
 
-时间线（与默认文档一致；上下文长度改变后首次需重新编译，可能略久）：
+下表为历史启动耗时参考。新版本冷启动时间须在 A3 现场确认。
 
 | 阶段 | 典型耗时 | 日志标志 |
 |---|---|---|
@@ -233,12 +237,21 @@ bash scripts/serve.sh run
 
 ### Gate 2：就绪
 
+保持外部流量关闭。四个 rank 就绪后先执行 `make runtime-check`，它会向每个 rank 发出一次带鉴权的短请求。检查当前运行日志中 16 个 worker 的真实 DSpark FULL 执行记录、异步调度、混合 KV、K 值与 SWA 模式。超时、缺少记录、配置不匹配均停止切换。
+
+若此前自动恢复失败并留下排空标记，先停止托管单元并关闭外部入口，确认已整组停机、重新建池和加载新实例。仅在此条件下使用以下命令恢复本机 router，再进行后续验收。
+
+```bash
+make runtime-check && bash scripts/container.sh pool-health && bash -c '. scripts/common.sh && rm -f "$DSV41_DRAIN_FILE"'
+```
+
+
 ```bash
 curl --noproxy '*' -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8021/health     # 200
 curl --noproxy '*' -s http://127.0.0.1:8021/v1/models -H "Authorization: Bearer $DSV41_API_KEY"
 ```
 
-router 只有所有 rank 都健康才返回 200。
+router 仅在全部 rank 健康、池就绪标记仍匹配且未排空时返回 200。
 
 ### Gate 3：功能验证
 
@@ -277,7 +290,7 @@ router 统计：`curl --noproxy '*' http://127.0.0.1:8021/router/stats -H "Autho
 ### 8.1 watchdog（手动）
 
 ```bash
-bash scripts/serve.sh run               # 若前台实例还在，先 Ctrl-C 结束它
+# 未用 systemd 且已完成验收后执行
 bash scripts/watchdog.sh start          # 自动拉起服务并持续监控
 bash scripts/watchdog.sh status
 ```
@@ -295,11 +308,9 @@ systemctl enable --now dsv41-container
 systemctl status dsv41-container
 ```
 
-单元流程：`container.sh up`（保证容器存在并已打补丁）→ `watchdog.sh start`。
-`systemctl stop` 只停 watchdog，**不会**停容器和模型；容器本身带 `--restart unless-stopped`，
-宿主重启后 Docker 会拉起容器，systemd 单元再拉起 watchdog 和服务。
+`container.sh up` 完成后，systemd 以前台方式监督 `watchdog.sh run`。`systemctl stop dsv41-container` 只停止 watchdog，模型和 Docker 容器继续运行。查看 `journalctl -u dsv41-container`，对 failed 状态报警。手动后台模式和 systemd 只能选一种。
 
-**建议演练一次**：`reboot` 后约 6–10 分钟内 `/health` 应恢复 200。
+独立池持续不可用时，router 停止接收新请求。watchdog 等待 `/router/drained`，默认最长 120 秒，超时可能中断长流。随后按 router、worker、provider、MetaService 顺序停机。恢复时先检查各 rank、池身份与 `runtime-check`，通过后解除排空。连续健康满 600 秒才重置两次重建额度。耗尽后进程非零退出，保持入口关闭并按切换方案回滚。不要通过无限重启单元绕过限制。
 
 ---
 
@@ -309,10 +320,10 @@ systemctl status dsv41-container
 |---|---|
 | 总体状态 | `bash scripts/doctor.sh` / `STATUS=1 bash scripts/serve.sh` / `bash scripts/watchdog.sh status` / `bash scripts/container.sh status` |
 | 看日志 | `tail -f /data/dsv41-v035rc1/logs/serve_*.log`，`router.log`，`watchdog.log` |
-| 重启服务 | `bash scripts/watchdog.sh restart` |
+| 重启服务 | 关闭流量，按托管方式停 watchdog，执行 `make stop`，再由原托管方式启动并验收 |
 | 只重启 router | `ROUTER_RESTART=1 bash scripts/serve.sh` |
-| 停服务（watchdog 在时先停它） | `bash scripts/watchdog.sh stop && STOP=1 bash scripts/serve.sh` |
-| 停 watchdog + 服务 | `bash scripts/kill_vllm.sh`（先 `--dry-run` 看会处理哪些进程） |
+| 停服务 | 先执行 `systemctl stop dsv41-container` 或手动模式的 `make watchdog-stop`，再执行 `make stop` |
+| 清理残留进程 | 先停止托管，再运行 `bash scripts/kill_vllm.sh --dry-run` 确认清理范围 |
 | 进入容器 | `bash scripts/container.sh shell` |
 | 在容器里跑压测 | `bash scripts/container.sh exec python3 scripts/bench_2k.py` |
 | 改服务参数（上下文、批大小等） | 改 `config/dsv41.local.env` → `bash scripts/watchdog.sh restart` |
@@ -345,6 +356,8 @@ router，以及带这个标记的进程：
 | 其余 | 同 [`deployment.md`](deployment.md) 第 6 节 | DP4/TP4、V2 runner、DSpark K=5、FULL_DECODE_ONLY 37 桶、prefix caching、Engram CPU offload、`--block-size 128` 等 |
 
 文档里的吞吐 / 显存实测数据都是在 1M 上下文下采集的；360448 下未重新采集，实际 KV 容量
+默认 `DSV41_SWA_BOUNDED_REPLAY=0`。如另行验收 `1`，须先关闭入口、排空、停止托管和服务，在旧配置下 `make container-down`，再切换设置、`make container-up` 并按升级方案执行全部检查。回退同理。禁止仅重启 router。启用时 router 按 128 token 扣减可复用前缀估计。
+
 以启动日志为准。自行调整长度时建议取 128 的整数倍（与 block size 对齐）。
 
 ---
@@ -359,7 +372,7 @@ router，以及带这个标记的进程：
 
 ## 11. 升级与回滚
 
-按[切换方案](upgrade-v0.35.0rc1-plan.md#7-single-cutover-with-rollback)逐项验收。入口保持关闭，执行 `make smoke`、`make serving-test`、`make acceptance`。后者向本机 rank 发出约 70K token 的请求，须在无业务流量时执行。检查长上下文、真实跨 rank 后端读取、图捕获、内存及服务指标后再恢复流量。如失败，停止新 watchdog、服务、容器组，恢复旧目录、配置、镜像与状态，重启旧服务并验证。
+按[切换方案](upgrade-v0.35.0rc1-plan.md#7-single-cutover-with-rollback)逐项验收。入口保持关闭，依次执行 `make runtime-check`、`make smoke`、`make serving-test`、`make acceptance`。最后一项在外置路由且开启池时会多次发送约 70K token 的请求，验证随机记录、局部修改、跨 rank 回读与随机盐冷请求，须在无业务流量时执行。检查长上下文、真实跨 rank 后端读取、图捕获、内存及服务指标后再恢复流量。如失败，停止新 watchdog、服务、容器组，恢复旧目录、配置、镜像与状态，重启旧服务并验证。
 
 ## 12. 故障排查
 

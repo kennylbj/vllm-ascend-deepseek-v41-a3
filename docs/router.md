@@ -66,7 +66,11 @@ STATUS=1 bash scripts/serve.sh
    `5557`–`5560`；
 4. 启动 router，监听 `DSV41_PORT`，把请求转发到各 rank；
 5. 健康检查仍以 `http://127.0.0.1:8021/health` 为准。router 在**所有 rank 都
-   健康**时才返回 200；任一 rank 未就绪时返回 503。
+   健康**、未排空且启用的池仍匹配时返回 200。
+
+排空标记存在、池就绪文件消失或被替换时，`/health` 和新推理请求返回 503。`/router/drained` 仅在排空中且已接收的请求全部结束后返回 200，计数覆盖读取请求体、分词和流式输出。`/router/stats` 提供 `draining` 和 `replay_tokens`。排空只约束经 router 进入的流量，必须限制直连端口。
+
+`DSV41_SWA_BOUNDED_REPLAY` 默认为 `0`。另行验收 `1` 时，重放层可能不发窗口缓存事件。router 在匹配所有已观察组后再扣减 128 token（按块向上取整）。该值用于选路，真实命中以引擎指标为准。切换须重建池和 worker。
 
 只重启路由器（不动 vLLM，约 1 秒中断）：
 
@@ -242,7 +246,7 @@ curl --noproxy '*' http://127.0.0.1:8021/router/stats \
 
 | 症状 | 原因 | 处理 |
 |---|---|---|
-| `/health` 503，但所有 rank `/health` 200 | router 尚未收到健康轮询结果 | 等 5 s；检查 `logs/router.log` |
+| `/health` 503，但所有 rank `/health` 200 | 排空、池代际变化或健康轮询尚未完成 | 检查 `/router/stats`、`container.sh pool-health` 与 `logs/router.log` |
 | `/health` 503，某个 rank 不健康 | 子 rank 启动失败 / 崩溃 | 看 `logs/serve_*.log`；watchdog 会整栈重启 |
 | `/router/stats` 401 | 已启用 stats token | 带 `Authorization: Bearer $DSV41_API_KEY` |
 | 路由全部 fallback、`cached_prefix_digests=0` | 没有 KV 事件 / prompt < 128 token / router 刚重启 | 发一个 >128 token 的请求；检查 5557–5560 |
@@ -254,7 +258,7 @@ curl --noproxy '*' http://127.0.0.1:8021/router/stats \
 | 想完全回退到 vLLM 内置 DP 均衡 | 不需要前缀亲和 | `DSV41_LB_MODE=internal` + `STOP=1 bash scripts/serve.sh` 后重启 |
 
 router 只做转发，不修改返回体；上游 401/404/429 等状态码和 SSE 流会原样透传。
-API key 仍由各 rank 的 `--api-key` 校验，router 会把客户端的 `Authorization`
+API key 仍由各 rank 的 `VLLM_API_KEY` 校验，router 会把客户端的 `Authorization`
 头转发给 `/tokenize` 与推理接口。
 
 ## 6. 安全说明

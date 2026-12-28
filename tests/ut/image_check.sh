@@ -23,6 +23,7 @@ git -C /vllm-workspace/vllm-ascend diff --exit-code --quiet -- vllm_ascend
 cp /tmp/original "$target"
 patches apply
 patches verify
+python3 -m tests.ut.runtime_evidence
 source scripts/common.sh
 source scripts/kv_offload.sh
 dsv41_kv_meta_config > /tmp/meta.conf

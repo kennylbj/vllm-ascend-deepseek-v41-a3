@@ -418,6 +418,11 @@ class _Load:
 class Router:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
+        self.drain_file = getattr(args, "drain_file", None)
+        self.pool_ready = getattr(args, "pool_ready", None)
+        self.generation = self._pool_generation()
+        self.inflight = 0
+        self.replay_tokens = getattr(args, "replay_tokens", 0)
         self.block_size = args.block_size
         self.ranks = [Rank(i, url.rstrip("/")) for i, url in enumerate(args.upstream)]
         if len(self.ranks) < 2:
@@ -813,7 +818,10 @@ class Router:
         if tokens:
             prompt_tokens = len(tokens)
             digests = prefix_digests(tokens, self.block_size)
-            matched = [rank.matched_blocks(digests) for rank in self.ranks]
+            # Replayed SWA groups are absent from the prefix event stream.
+            # Still require all observed groups (including cacheable draft KV).
+            rewind = (self.replay_tokens + self.block_size - 1) // self.block_size
+            matched = [max(0, rank.matched_blocks(digests) - rewind) for rank in self.ranks]
         rank_index = self._choose_rank(key, matched, prompt_tokens)
         uncached = [max(prompt_tokens - m * self.block_size, 0) for m in matched]
         return Decision(rank_index, prompt_tokens, uncached)
@@ -906,9 +914,27 @@ class Router:
             pass
         return out
 
+    def _pool_generation(self):
+        if self.pool_ready:
+            try:
+                st = os.stat(self.pool_ready)
+                return st.st_dev, st.st_ino, st.st_mtime_ns
+            except OSError:
+                return None
+        return None
+
+    def draining(self) -> bool:
+        if self.drain_file and os.path.exists(self.drain_file):
+            return True
+        # Never silently switch live workers to a replacement pool.
+        return bool(self.pool_ready and
+                    (self.generation is None or self.generation != self._pool_generation()))
+
     async def handle(self, request: web.Request) -> web.StreamResponse:
+        if request.path == "/router/drained":
+            return web.Response(status=200 if self.draining() and not self.inflight else 503)
         if request.path == "/health":
-            healthy = all(rank.healthy for rank in self.ranks)
+            healthy = not self.draining() and all(rank.healthy for rank in self.ranks)
             return web.Response(status=200 if healthy else 503,
                                 text="ok" if healthy else "not ready")
         if request.path == "/router/stats":
@@ -919,10 +945,19 @@ class Router:
             return web.json_response(self.stats_snapshot())
         if request.path == "/metrics":
             return await self._aggregate_metrics()
-        return await self.proxy(request)
+        if self.draining():
+            return web.Response(status=503, text="draining")
+        # Count before the first await, including body reads and tokenization.
+        self.inflight += 1
+        try:
+            return await self.proxy(request)
+        finally:
+            self.inflight -= 1
 
     def stats_snapshot(self) -> dict[str, Any]:
         return {
+            "draining": self.draining(),
+            "replay_tokens": self.replay_tokens,
             "policy": self.policy,
             "ranks": [{"url": r.url, "active": r.active, "healthy": r.healthy,
                        "cached_prefix_digests": len(r.digests),
@@ -978,6 +1013,9 @@ def build_app(router: Router) -> web.Application:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--drain-file")
+    parser.add_argument("--pool-ready")
+    parser.add_argument("--replay-tokens", type=int, default=0)
     parser.add_argument("--listen", type=int, default=8021)
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--upstream", action="append", required=True,

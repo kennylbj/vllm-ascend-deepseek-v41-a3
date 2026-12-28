@@ -163,15 +163,22 @@ echo 'memcache_total_capacity_bytes{medium="dram"}' "$n"
         script.write_text(script.read_text().replace("/usr/local/Ascend/cann-9.3.0.P253", str(cann))
                           .replace("/usr/local/python3.12.13", str(self.base)))
         self.stub("python3.12", """#!/bin/bash
+if [[ "$1" == */host_capacity.py ]]; then
+  echo "$2 $3" > "$MOCK_DIR/budget"
+  if [[ "${MOCK_LOW_MEMORY:-0}" == 1 ]]; then exit 1; fi
+fi
 if [[ "$1" == */patch_install.py && ! -e "$MOCK_DIR/patched" ]]; then exit 1; fi
 if [[ "$1" == "-c" ]]; then echo "/memcache/lib"; fi
 if [[ "$1" == "-" ]]; then cat >/dev/null; fi
-if [[ "$1" == "-m" ]]; then echo "$MMC_LOCAL_CONFIG_PATH" > "$MOCK_DIR/worker"; fi
+if [[ "$1" == "-m" ]]; then
+  [[ "$VLLM_API_KEY" == secret-no-print && "$*" != *secret-no-print* ]] || exit 1
+  echo "$MMC_LOCAL_CONFIG_PATH" > "$MOCK_DIR/worker"
+fi
 exit 0
 """)
         command = ["bash", str(script), "print-args"]
         env = dict(self.env, DSV41_ROOTFS="/", DSV41_IN_CONTAINER="1", DSV41_ALLOW_MULTI="1",
-                   DSV41_CANN_HOME=str(cann), DSV41_PYTHONHOME=str(self.base), DSV41_API_KEY="secret-no-print")
+                   DSV41_CANN_HOME=str(cann), DSV41_PYTHONHOME=str(self.base), DSV41_API_KEY="secret-no-print", VLLM_API_KEY="stale")
         for key in ("", "change-me-to-a-long-random-string"):
             denied = run(command[:2], dict(env, DSV41_API_KEY=key))
             self.assertNotEqual(denied.returncode, 0)
@@ -179,6 +186,11 @@ exit 0
         for state in ("0", "1"):
             self.assertIn("补丁校验失败", run(command[:2], dict(env, DSV41_KV_OFFLOAD=state)).stderr)
         (self.base / "patched").touch()
+        for state in ("0", "1"):
+            rejected = run(command[:2], dict(env, MOCK_LOW_MEMORY="1", DSV41_KV_OFFLOAD=state))
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual((self.base / "budget").read_text().strip(), "0 128")
+            self.assertFalse((self.base / "worker").exists())
         self.assert_ok(run(command[:2], env))
         deadline = time.monotonic() + 5
         while not (self.base / "worker").exists() and time.monotonic() < deadline:
@@ -197,5 +209,34 @@ exit 0
         off = run(command, dict(env, DSV41_KV_OFFLOAD="0"))
         self.assert_ok(off)
         self.assertNotIn("--kv-transfer-config", off.stdout)
-        for extra in ("--swa-bounded-replay", "--additional-config={}", "--kv-transfer-config={}"):
-            self.assertNotEqual(run(command, dict(env, DSV41_EXTRA_SERVE_ARGS=extra)).returncode, 0)
+        for extra in ("--swa-bounded-replay", "--additional-config={}", "--kv-transfer-config={}",
+                      "--swa_bounded_replay", "-cc {}", "--api_key=hidden-value",
+                      "--api-key hidden-value", "--prefix-cache-retention-interval 0",
+                      "--additional_config.foo=1", "--config example.yaml", "--host 0.0.0.0"):
+            invalid = run(command, dict(env, DSV41_EXTRA_SERVE_ARGS=extra))
+            self.assertNotIn("hidden-value", invalid.stdout + invalid.stderr)
+            self.assertNotEqual(invalid.returncode, 0)
+        replay = run(command, dict(env, DSV41_SWA_BOUNDED_REPLAY="1"))
+        self.assert_ok(replay)
+        self.assertIn("--swa-bounded-replay", replay.stdout.splitlines())
+        self.assertNotIn("--no-swa-bounded-replay", replay.stdout)
+        self.assertNotEqual(run(command, dict(env, DSV41_SWA_BOUNDED_REPLAY="yes")).returncode, 0)
+
+    def test_fingerprint_is_secret_independent_and_tracks_compilation(self):
+        cmd = ["bash", str(ROOT / "scripts/serve.sh"), "fingerprint"]
+        def fingerprint(**settings):
+            result = run(cmd, dict(self.env, **settings))
+            self.assert_ok(result)
+            self.assertRegex(result.stdout.strip(), r"^[0-9a-f]{64}$")
+            return result.stdout
+        baseline = fingerprint()
+        self.assertEqual(baseline, fingerprint(DSV41_API_KEY="rotated"))
+        for key, value in (("SWA_BOUNDED_REPLAY", "1"), ("SPEC_TOKENS", "7"), ("TP", "8"),
+                           ("MAX_NUM_SEQS", "16"), ("CUDAGRAPH_SIZES", "1,2,3")):
+            self.assertNotEqual(baseline, fingerprint(**{"DSV41_" + key: value}))
+
+    def test_replay_change_requires_a_fresh_pool(self):
+        self.assert_ok(self.container())
+        self.assertNotEqual(self.container("pool-health", DSV41_SWA_BOUNDED_REPLAY="1").returncode, 0)
+        self.assertNotEqual(self.container(DSV41_SWA_BOUNDED_REPLAY="1").returncode, 0)
+        self.assertTrue(self.provider.exists())

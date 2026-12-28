@@ -14,6 +14,7 @@ scripts/patches/vllm-4cc0dd4/
 ├── 0001-deepseek-v41-encoding-safety.patch
 ├── 0002-deepseek-v41-effort-budgets.patch
 ├── 0003-expert-map-cpu.patch
+├── 0004-dspark-runtime-evidence.patch
 └── series.conf
 ```
 
@@ -53,6 +54,10 @@ scripts/patches/vllm-4cc0dd4/
 ### vLLM 0003 · 专家映射日志
 
 仅启动时将映射复制到 CPU 列表，按原顺序记录非空项。
+
+### vLLM 0004 · DSpark 实际执行记录
+
+Ascend DSpark 调用的 DFlash 基类首次完成真实 FULL 草稿图调度后，每个 worker 打印一次 `DSV41_DRAFT_FULL`，排除 dummy 和 profile。`make runtime-check` 检查本次启动的 DP/TP 坐标、异步调度、混合 KV、SWA 与 K。该记录仅证明首次命中，仍需观察后续是否回退。
 
 ## 2. 随 rc2 退役的补丁
 

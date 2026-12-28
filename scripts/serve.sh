@@ -11,7 +11,7 @@
 #   * 360448-token context (DSV41_MAX_MODEL_LEN), prefix caching with sparse
 #     sliding-window checkpoints (DSV41_PREFIX_CACHE_RETENTION_INTERVAL=4096),
 #     engram CPU offload / DP shared memory, prompt_tokens_details in usage
-#   * optional Bearer-token authentication (--api-key)
+#   * Bearer-token authentication via VLLM_API_KEY
 #
 # Usage:
 #   bash scripts/serve.sh                 # start in background
@@ -73,7 +73,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_ROUTER_PREFILL_WEIGHT:=0.5}"         # weight of prompt tokens already queued for prefill
 : "${DSV41_ROUTER_LOAD_INTERVAL:=2}"            # seconds between /metrics scrapes (0 disables)
 
-RUN_ID="dsv41rc1-$(date +%Y%m%d_%H%M%S)"
+RUN_ID="dsv41rc1-$(date +%Y%m%d_%H%M%S)-$$"
 LOG_FILE="$DSV41_RESULTS/serve_${RUN_ID}.log"
 
 stop_router() {
@@ -101,6 +101,11 @@ start_router() {
       rargs+=(--kv-events "tcp://127.0.0.1:$((DSV41_KV_EVENTS_BASE_PORT + i))")
     fi
   done
+  rargs+=(--drain-file "$DSV41_DRAIN_FILE")
+  if [ "$DSV41_SWA_BOUNDED_REPLAY" = 1 ]; then rargs+=(--replay-tokens 128); fi
+  if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
+    rargs+=(--pool-ready "$(dsv41_kv_config_dir)/../ready")
+  fi
   if [ -f "$DSV41_ROUTER_LOG" ] && [ "$(stat -c%s "$DSV41_ROUTER_LOG" 2>/dev/null || echo 0)" -gt 10485760 ]; then
     mv -f "$DSV41_ROUTER_LOG" "$DSV41_ROUTER_LOG.1"
   fi
@@ -184,8 +189,7 @@ ARGS=(
   --speculative-config "$SPEC_JSON"
   --engram-config "$ENGRAM_JSON"
   --additional-config "$ADDITIONAL_JSON"
-  # Both differ from the v0.35.0 defaults (bounded replay on, interval 0).
-  --no-swa-bounded-replay
+  # Keep periodic checkpoints for cacheable groups in both modes.
   --prefix-cache-retention-interval "$DSV41_PREFIX_CACHE_RETENTION_INTERVAL"
 )
 
@@ -204,47 +208,48 @@ if [ "$DSV41_LB_MODE" = "external" ]; then
 else
   ARGS+=(--data-parallel-size "$DSV41_DP" --port "$DSV41_PORT")
 fi
-[ -n "$DSV41_API_KEY" ] && ARGS+=(--api-key "$DSV41_API_KEY")
+dsv41_kv_validate
+if [ "$DSV41_SWA_BOUNDED_REPLAY" = 1 ]; then
+  ARGS+=(--swa-bounded-replay)
+else
+  ARGS+=(--no-swa-bounded-replay)
+fi
 [ "$DSV41_ENABLE_EXPERT_PARALLEL" = "1" ] && ARGS+=(--enable-expert-parallel)
 [ "$DSV41_ENABLE_PREFIX_CACHING" = "1" ] && ARGS+=(--enable-prefix-caching)
 [ "$DSV41_ENABLE_PROMPT_TOKENS_DETAILS" = "1" ] && ARGS+=(--enable-prompt-tokens-details)
-if [ -n "${DSV41_EXTRA_SERVE_ARGS// /}" ]; then
-  # Deliberately simple word splitting: do not put spaces inside a value here.
-  # shellcheck disable=SC2206
-  EXTRA=( $DSV41_EXTRA_SERVE_ARGS )
-  for arg in "${EXTRA[@]}"; do
-    case "$arg" in
-      --additional-config*|--compilation-config*|--speculative-config*|--engram-config*|--kv-transfer-config*|--kv-offloading-size*|--quantization*|--model-loader-extra-config*|--api-key*)
-        dsv41_kv_error "Refusing conflicting extra argument ${arg%%=*}" ;;
-    esac
-  done
-  ARGS+=("${EXTRA[@]}")
+# Only valueless logging options are safe here. Unknown arguments may contain
+# credentials, aliases or nested config overrides. Never echo rejected input.
+if [[ "$DSV41_EXTRA_SERVE_ARGS" == *$'\n'* ]]; then
+  dsv41_kv_error "Multiline extra arguments are unsupported"
 fi
+read -r -a EXTRA <<< "$DSV41_EXTRA_SERVE_ARGS"
+for arg in ${EXTRA[@]+"${EXTRA[@]}"}; do
+  case "${arg//_/-}" in
+    --disable-uvicorn-access-log|--enable-request-id-headers) ARGS+=("${arg//_/-}") ;;
+    *) dsv41_kv_error "Unsupported DSV41_EXTRA_SERVE_ARGS option. Use the dedicated settings." ;;
+  esac
+done
 
-if [ "${ROUTER_RESTART:-0}" != "1" ]; then
-  dsv41_kv_validate
-  if [ "$DSV41_KV_OFFLOAD" = "1" ]; then
-    for arg in "${ARGS[@]}"; do
-      case "$arg" in
-        --kv-transfer-config|--kv-transfer-config=*|--kv-offloading-size|--kv-offloading-size=*|--no-enable-prefix-caching|--swa-bounded-replay)
-          dsv41_kv_error "KV offload 与额外参数 $arg 冲突"
-          ;;
-      esac
-    done
+if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
     KV_TRANSFER_JSON=$(printf '{"kv_connector":"AscendStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"memcache","use_layerwise":false,"load_async":false,"lookup_rpc_port":"%s"}}' "$DSV41_PORT")
     ARGS+=(--kv-transfer-config "$KV_TRANSFER_JSON")
-  fi
 fi
 
-if [ "${1:-}" = print-args ]; then
-  redact=0
-  for arg in "${ARGS[@]}"; do
-    if [ "$redact" = 1 ]; then echo REDACTED; redact=0; continue; fi
-    printf '%s\n' "$arg"
-    if [ "$arg" = --api-key ]; then redact=1; fi
-  done
-  exit 0
-fi
+# Hash the effective argv without credentials. Include file contents
+# so a patch or checkpoint revision invalidates the compiled graph namespace.
+cache_identity() {
+  {
+    printf '%s\0' "$DSV41_RELEASE_ID" "$DSV41_USE_V2" "$DSV41_HCCL_BUFFSIZE" \
+      "$DSV41_HCCL_OP_EXPANSION_MODE" "${ARGS[@]}"
+    (cd "$SELF_DIR" && export LC_ALL=C && sha256sum x0ken0-1214.sha256 patches/*/series.conf patches/*/*.patch)
+  } | sha256sum | cut -d' ' -f1
+}
+case "${1:-}" in
+  print-args)
+    printf '%s\n' "${ARGS[@]}"
+    exit 0 ;;
+  fingerprint) cache_identity; exit 0 ;;
+esac
 
 # ---- container runtime hand-off ----------------------------------------------
 # Everything below needs the image's Python / CANN, so with DSV41_RUNTIME=docker
@@ -433,12 +438,28 @@ PY
     echo "[kv] device_sdma DRAM=${DSV41_KV_POOL_GIB}GiB/node，metrics=127.0.0.1:$DSV41_KV_METRICS_PORT"
 fi
 
+if [ "$DSV41_RUNTIME" = docker ] && [ "${ROUTER_RESTART:-0}" != 1 ]; then
+  # A healthy provider has already allocated its pool. Recheck the remaining
+  # budget on every load, including worker-only restarts and pool-off launches.
+  "$PY" "$SELF_DIR/host_capacity.py" 0 "$DSV41_HOST_RESERVE_GIB"
+  cache_id=$(cache_identity)
+  export VLLM_CACHE_ROOT="/root/.cache/vllm/$cache_id"
+  export TORCHINDUCTOR_CACHE_DIR="$VLLM_CACHE_ROOT/inductor"
+  export TRITON_CACHE_DIR="$VLLM_CACHE_ROOT/triton"
+  echo "[serve] compilation cache $cache_id"
+  printf '%s %s\n' "$RUN_ID" "$cache_id" > "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run.$$"
+  mv -f "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run.$$" "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run"
+fi
+# The pinned vLLM middleware reads this when --api-key is absent. Keep
+# secrets out of process arguments and override any inherited vLLM key.
+export VLLM_API_KEY="$DSV41_API_KEY"
+
 # ---- launch ----------------------------------------------------------------
 echo "[serve] runtime=$DSV41_RUNTIME ROOTFS=$DSV41_ROOTFS instance=$DSV41_INSTANCE_ID offline=$DSV41_OFFLINE"
 echo "[serve] model=$DSV41_MODEL tp=$DSV41_TP dp=$DSV41_DP port=$DSV41_PORT served=$DSV41_SERVED_NAME"
-echo "[serve] api-key: $([ -n "$DSV41_API_KEY" ] && echo "已启用 (len=${#DSV41_API_KEY})" || echo "未启用 (仅限内网)")"
+echo "[serve] api-key: $([ -n "$DSV41_API_KEY" ] && echo "已启用" || echo "未启用 (仅限内网)")"
 echo "[serve] DSpark K=$DSV41_SPEC_TOKENS FULL_DECODE_ONLY max_len=$DSV41_MAX_MODEL_LEN prompt_tokens_details=$DSV41_ENABLE_PROMPT_TOKENS_DETAILS"
-echo "[serve] prefix cache: retention_interval=$DSV41_PREFIX_CACHE_RETENTION_INTERVAL swa_bounded_replay=off"
+echo "[serve] prefix cache: retention_interval=$DSV41_PREFIX_CACHE_RETENTION_INTERVAL swa_bounded_replay=$DSV41_SWA_BOUNDED_REPLAY"
 echo "[serve] engram: cpu_offload=true dp_shared_memory=true"
 echo "[serve] 日志：$LOG_FILE"
 

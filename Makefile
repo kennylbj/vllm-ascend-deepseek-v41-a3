@@ -4,7 +4,7 @@ ROOT  := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 .PHONY: help doctor setup patches verify serve status stop kill watchdog-start watchdog-stop watchdog-status router-restart smoke bench bench8 analyze test lint clean container-up container-down container-status container-shell container-recreate container-cmd probe
 
 help:
-	@echo "  make image-test | checkpoint | hccl | serving-test | acceptance (see docs/offline-deployment.md)"
+	@echo "  make image-test | checkpoint | hccl | runtime-check | serving-test | acceptance (see docs/offline-deployment.md)"
 	@echo "vllm-ascend-deepseek-v41-a3"
 	@echo
 	@echo "  --- DSV41_RUNTIME=docker（离线 / 旧 glibc 宿主，见 docs/offline-deployment.md）---"
@@ -30,6 +30,7 @@ help:
 	@echo "  make doctor          只读预检（rootfs/权重/补丁/端口）"
 	@echo "  make smoke           冒烟测试"
 	@echo "  make bench           2K 吞吐压测"
+	@echo "  make bench4          DP4 多前缀吞吐与分 rank 统计"
 	@echo "  make bench8          8K 推测解码压测"
 	@echo "  make analyze LOG=... serve 日志分析（停顿占比 / lockstep / KV 饱和）"
 	@echo "  make test            单元测试（patch 状态 / OCI 解包 / router / 日志分析）"
@@ -120,8 +121,8 @@ clean:
 	rm -rf $(ROOT)/logs/*.log
 	find $(ROOT) -type d -name __pycache__ -prune -exec rm -rf {} +
 
-.PHONY: checkpoint hccl acceptance serving-test image-test
-checkpoint hccl acceptance serving-test:
+.PHONY: checkpoint hccl runtime-check acceptance serving-test bench4 image-test
+checkpoint hccl runtime-check acceptance serving-test bench4:
 	bash $(ROOT)/scripts/run_check.sh $@
 
 image-test:
