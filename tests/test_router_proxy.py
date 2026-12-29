@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
+import tempfile
 import sys
 import unittest
 from types import SimpleNamespace
@@ -41,6 +42,7 @@ class FakeRank:
         self.completions = 0
         self.tokenize_bodies: list = []
         self.first_token_delay = 0.0
+        self.stream_gates = None
         self.close_next = 0          # drop the connection before answering, N times
         self.midstream_close = False  # send one chunk, then drop the connection
         self.runner: web.AppRunner | None = None
@@ -89,12 +91,17 @@ class FakeRank:
         if body.get("stream", True):
             resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await resp.prepare(request)
+            if self.stream_gates:
+                await asyncio.wait_for(self.stream_gates[0].wait(), 10)
             await asyncio.sleep(self.first_token_delay)
             await resp.write(b"data: first\n\n")
             if self.midstream_close:
                 request.transport.close()
                 return resp
-            await asyncio.sleep(0.05)
+            if self.stream_gates:
+                await asyncio.wait_for(self.stream_gates[1].wait(), 10)
+            else:
+                await asyncio.sleep(0.05)
             await resp.write(b"data: [DONE]\n\n")
             return resp
         await asyncio.sleep(self.first_token_delay)
@@ -245,10 +252,58 @@ class ProxyTest(unittest.TestCase):
                         self.assertEqual(resp.status, 503)
         run(go())
 
+    def test_drain_tracks_stream_and_pool_generation(self):
+        async def go(directory):
+            drain = directory / "drain"
+            ready = directory / "ready"
+            ready.write_text("pool1")
+            a, b = FakeRank(), FakeRank()
+            a.stream_gates = (asyncio.Event(), asyncio.Event())
+            a.stream_gates[0].set()
+            async with Harness([a, b], drain_file=drain, pool_ready=ready) as h:
+                async with aiohttp.ClientSession() as s:
+                    async with s.post(h.base + "/v1/completions", json=BODY) as resp:
+                        self.assertIn(b"first", await resp.content.readany())
+                        drain.touch()
+                        async with s.get(h.base + "/router/ready") as check:
+                            self.assertEqual(check.status, 200)
+                        for path in ("/health", "/router/drained"):
+                            async with s.get(h.base + path) as check:
+                                self.assertEqual(check.status, 503)
+                        async with s.post(h.base + "/v1/completions", json=BODY) as refused:
+                            self.assertEqual(refused.status, 503)
+                        self.assertEqual(a.completions + b.completions, 1)
+                        a.stream_gates[1].set()
+                        self.assertIn(b"[DONE]", await resp.read())
+                    async with s.get(h.base + "/router/drained") as check:
+                        self.assertEqual(check.status, 200)
+                    drain.unlink()
+                    self.assertFalse(h.router.draining())
+                    ready.rename(directory / "old")
+                    self.assertTrue(h.router.draining())
+                    ready.write_text("pool2")
+                    self.assertTrue(h.router.draining())
+                    async with s.get(h.base + "/router/ready") as check:
+                        self.assertEqual(check.status, 503)
+        with tempfile.TemporaryDirectory() as tmp:
+            run(go(pathlib.Path(tmp)))
+
+    def test_replay_debits_one_window(self):
+        async def go():
+            async with Harness([FakeRank(tokens=512), FakeRank(tokens=512)], replay_tokens=128) as h:
+                from unittest.mock import Mock
+                for rank in h.router.ranks:
+                    rank.matched_blocks = Mock(return_value=3)
+                decision = await h.router.route(SimpleNamespace(headers={}), b'{"prompt":"foo"}')
+                self.assertEqual(decision.uncached_for(0), 256)
+                self.assertEqual((await h.stats())["replay_tokens"], 128)
+        run(go())
+
     def test_load_is_booked_until_first_byte_then_released(self) -> None:
         async def go() -> None:
             a, b = FakeRank(tokens=1000), FakeRank(tokens=1000)
-            a.first_token_delay = 0.6
+            # Hold each phase until the client has observed the accounting.
+            a.stream_gates = (asyncio.Event(), asyncio.Event())
             async with Harness([a, b]) as h:
                 async with aiohttp.ClientSession() as s:
                     async with s.post(h.base + "/v1/completions", json=BODY) as resp:
@@ -257,9 +312,11 @@ class ProxyTest(unittest.TestCase):
                         r0 = st["ranks"][0]
                         self.assertEqual((r0["active"], r0["inflight_tokens"], r0["pending_prefill"]),
                                          (1, 1000, 1000))
+                        a.stream_gates[0].set()
                         await resp.content.readany()              # first body bytes
                         r0 = (await h.stats())["ranks"][0]
                         self.assertEqual((r0["inflight_tokens"], r0["pending_prefill"]), (1000, 0))
+                        a.stream_gates[1].set()
                         await resp.read()
                 await asyncio.sleep(0.1)
                 r0 = (await h.stats())["ranks"][0]
@@ -365,8 +422,8 @@ class ProxyTest(unittest.TestCase):
                         self.assertEqual(resp.status, 200)
                         await resp.read()
             sent = ranks[0].tokenize_bodies + ranks[1].tokenize_bodies
-            self.assertEqual([b["chat_template_kwargs"] for b in sent],
-                             [{"reasoning_effort": "low", "enable_thinking": True}])
+            self.assertEqual([b["reasoning_effort"] for b in sent], ["low"])
+            self.assertNotIn("chat_template_kwargs", sent[0])
         run(go())
 
     def test_stats_expose_new_fields(self) -> None:

@@ -26,8 +26,8 @@ class PatchInstallTest(unittest.TestCase):
         shutil.copy2(ROOT / "Makefile", self.project)
         self.ascend = self.base / "vllm-workspace" / "vllm-ascend"
         self.vllm = self.base / "vllm-workspace" / "vllm"
-        self.ascend_patches = scripts / "patches" / "vllm-ascend-v0.34.0rc1"
-        self.vllm_patches = scripts / "patches" / "vllm-62d4bc3"
+        self.ascend_patches = scripts / "patches" / "vllm-ascend-v0.35.0rc1"
+        self.vllm_patches = scripts / "patches" / "vllm-4cc0dd4"
         self.lookup = self.ascend / "vllm_ascend/lookup.py"
         self.lookup.parent.mkdir(parents=True)
         self.lookup.write_text("lookup = 0\n")
@@ -120,6 +120,17 @@ class PatchInstallTest(unittest.TestCase):
         self.assertEqual(self.slot.read_text(), "slot = 0\n")
         self.assertFalse(self.record(self.ascend).exists())
 
+    def test_second_write_failure_rolls_back_both_trees(self):
+        installer = self.project / "scripts/patch_install.py"
+        installer.write_text(installer.read_text().replace(
+            "        self.record = self.expected",
+            '        if self.name == "vllm":\n            raise OSError("injected write failure")\n'
+            "        self.record = self.expected"))
+        self.assert_failed(self.patches("apply"), "injected write failure")
+        for tree in (self.ascend, self.vllm):
+            self.assertEqual(self.git(tree, "diff", "HEAD"), "")
+            self.assertFalse(self.record(tree).exists())
+
     def test_restored_source_with_manifest_fails_strict_verify(self):
         self.assert_ok(self.patches("apply"))
         self.git(self.ascend, "checkout", "HEAD", "--", "slot.py")
@@ -166,7 +177,7 @@ class PatchInstallTest(unittest.TestCase):
 class ShippedSeriesTest(unittest.TestCase):
     def test_series_list_exactly_the_shipped_patches(self):
         directories = sorted(p for p in (ROOT / "scripts/patches").iterdir() if p.is_dir())
-        self.assertEqual([p.name for p in directories], ["vllm-62d4bc3", "vllm-ascend-v0.34.0rc1"])
+        self.assertEqual([p.name for p in directories], ["vllm-4cc0dd4", "vllm-ascend-v0.35.0rc1"])
         for directory in directories:
             names = [line.strip() for line in
                      (directory / "series.conf").read_text(encoding="utf-8").splitlines()

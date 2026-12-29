@@ -19,6 +19,7 @@ set -uo pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=common.sh
 . "$SELF_DIR/common.sh"
+. "$SELF_DIR/kv_offload.sh"
 
 QUIET=0
 PROBE=0
@@ -115,14 +116,24 @@ if [ "$DSV41_RUNTIME" = "docker" ]; then
     if [ "$cstate" = "running" ]; then
       CONTAINER_RUNNING=1
       ok "容器 $DSV41_CONTAINER 运行中"
+      bash "$SELF_DIR/container.sh" exec -- python3 "$SELF_DIR/checkpoint.py" \
+        "$DSV41_MODEL" "$DSV41_RESULTS/x0ken0-1214.pin" || bad "Checkpoint verification failed"
+      if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
+        bash "$SELF_DIR/container.sh" pool-health && ok "Memcache provider and capacity" ||
+          bad "Memcache provider, allocation or generation mismatch"
+        [ -s /etc/hccn.conf ] || bad "Missing /etc/hccn.conf"
+        [ -s /usr/local/Ascend/driver/version.info ] || bad "Missing driver/version.info"
+        grep -HE 'HugePages|MemFree' /sys/devices/system/node/node*/meminfo 2>/dev/null || true
+        df -h /dev/shm
+      fi
       dx() { docker exec "$DSV41_CONTAINER" "$@"; }
       ok "glibc: 宿主 [$(ldd --version 2>&1 | head -1)] / 容器 [$(dx bash -c 'ldd --version 2>&1 | head -1')]"
       ct_py=$(dx bash -c 'ls -d /usr/local/python3.12* 2>/dev/null | sort -V | tail -1')
       ct_cann=$(dx bash -c 'ls -d /usr/local/Ascend/cann-* 2>/dev/null | sort -V | tail -1')
       [ -n "$ct_py" ] && ok "容器 Python: $ct_py" || bad "容器内找不到 /usr/local/python3.12*"
-      [ -n "$ct_cann" ] && ok "容器 CANN: $ct_cann" || bad "容器内找不到 /usr/local/Ascend/cann-*"
+      [ "$ct_cann" = /usr/local/Ascend/cann-9.3.0.P253 ] && ok "容器 CANN: $ct_cann" || bad "容器内找不到 /usr/local/Ascend/cann-*"
       dx test -f /vllm-workspace/vllm/vllm/__init__.py && ok "源码: vllm-workspace/vllm" || bad "容器内缺 vllm 源码"
-      dx test -f /vllm-workspace/vllm-ascend/vllm_ascend/envs.py && ok "源码: vllm-workspace/vllm-ascend" || bad "容器内缺 vllm-ascend 源码"
+      dx test -f /vllm-workspace/vllm-ascend/vllm_ascend/__init__.py && ok "源码: vllm-workspace/vllm-ascend" || bad "容器内缺 vllm-ascend 源码"
       if dx bash -c 'ls /vllm-workspace/vllm-ascend/vllm_ascend/vllm_ascend_C*.so >/dev/null 2>&1'; then
         ok "预编译扩展 vllm_ascend_C*.so"
       else
@@ -143,7 +154,7 @@ else
   [ -f "${CANNDIR:-/nonexistent}/set_env.sh" ] && ok "CANN: $CANNDIR" || bad "rootfs CANN 缺失"
   for f in \
     "$DSV41_ROOTFS/vllm-workspace/vllm/vllm/__init__.py" \
-    "$DSV41_ROOTFS/vllm-workspace/vllm-ascend/vllm_ascend/envs.py"; do
+    "$DSV41_ROOTFS/vllm-workspace/vllm-ascend/vllm_ascend/__init__.py"; do
     [ -f "$f" ] && ok "源码: ${f#"$DSV41_ROOTFS/"}" || bad "源码缺失: $f"
   done
   if ls "$DSV41_ROOTFS"/vllm-workspace/vllm-ascend/vllm_ascend/vllm_ascend_C*.so >/dev/null 2>&1; then
@@ -202,18 +213,21 @@ fi
 
 section "补丁"
 if { [ "$DSV41_RUNTIME" = "docker" ] && [ "$CONTAINER_RUNNING" = 1 ]; } \
-   || { [ "$DSV41_RUNTIME" != "docker" ] && [ -f "$DSV41_ROOTFS/vllm-workspace/vllm-ascend/vllm_ascend/envs.py" ]; }; then
+   || { [ "$DSV41_RUNTIME" != "docker" ] && [ -f "$DSV41_ROOTFS/vllm-workspace/vllm-ascend/vllm_ascend/__init__.py" ]; }; then
   if bash "$SELF_DIR/apply_patches.sh" verify >/dev/null 2>&1; then
     ok "补丁校验通过"
   else
-    warn "补丁状态异常，运行 bash scripts/apply_patches.sh status"
+    bad "补丁状态异常，运行 bash scripts/apply_patches.sh status"
   fi
 else
   warn "跳过补丁检查（rootfs / 容器不可用）"
 fi
 
 section "服务"
-if [ -n "${DSV41_API_KEY:-}" ]; then
+if [ "$DSV41_RUNTIME" = docker ] && { [ "$DSV41_API_KEY" = change-me-to-a-long-random-string ] ||
+    { [ -z "$DSV41_API_KEY" ] && [ "$DSV41_HOST" != 127.0.0.1 ] && [ "$DSV41_HOST" != ::1 ]; }; }; then
+  bad "Set a real DSV41_API_KEY for Docker serving"
+elif [ -n "${DSV41_API_KEY:-}" ]; then
   ok "DSV41_API_KEY 已设置 (len=${#DSV41_API_KEY})"
 else
   warn "DSV41_API_KEY 未设置：服务将不带鉴权（仅可用于 loopback 测试）"

@@ -33,7 +33,9 @@ _TS = r"INFO (\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)"
 STAT_RE = re.compile(
     _TS + r" \[loggers\.py:\d+\] Engine (\d+): Avg prompt throughput: ([\d.]+) tokens/s, "
     r"Avg generation throughput: ([\d.]+) tokens/s, Running: (\d+) reqs, Waiting: (\d+) reqs, "
-    r"\w+ KV cache usage: ([\d.]+)%(?:, Prefix cache hit rate: ([\d.]+)%)?")
+    r"(?:Deferred: \d+ reqs, )?(?:Finished: \d+ reqs, )?"
+    r"(?:KV fetch: \d+ waiting to start, \d+ in progress, \d+ completed waiting, )?"
+    r"(?:Preemptions: \d+, )?\w+ KV cache usage: ([\d.]+)%(?:, Prefix cache hit rate: ([\d.]+)%)?")
 SPEC_RE = re.compile(
     r"\(\w+_DP(\d+)[^)]*\) " + _TS + r" \[metrics\.py:\d+\] SpecDecoding metrics: .*?Drafted: (\d+) tokens")
 KV_SIZE_RE = re.compile(r"KV cache size: ([\d,]+) tokens")

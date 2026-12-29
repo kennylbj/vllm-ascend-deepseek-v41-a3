@@ -26,13 +26,11 @@
 #   bash scripts/container.sh print-args   # same, one raw argument per line
 #
 # Settings (env or config/dsv41.local.env):
-#   DSV41_IMAGE=quay.io/ascend/vllm-ascend:v0.34.0rc1-a3   DSV41_CONTAINER=dsv41
+#   DSV41_IMAGE=quay.io/ascend/vllm-ascend:v0.35.0rc1-a3   DSV41_CONTAINER=dsv41
 #   DSV41_STATE_DIR      host dir for /root/.cache (compile caches) and /root/ascend (CANN logs)
 #   DSV41_DOCKER_PRIVILEGED=1   0 → explicit --device list instead of --privileged
 #   DSV41_DOCKER_EXTRA_ARGS     extra `docker run` words (no spaces inside a value)
 #   DSV41_DOCKER_EXTRA_MOUNTS   extra "-v" specs, space separated (host:container[:opts])
-#   DSV41_CONTAINER_SOURCE_ENV=1  wrap `exec` with the image's set_env.sh chain
-#   DSV41_SKIP_PATCHES=1        `up` does not run apply_patches.sh
 #   DSV41_HOST_ROOT      prefix for host paths under /usr/local, /etc, /dev (tests only)
 # =============================================================================
 set -Eeuo pipefail
@@ -47,11 +45,8 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_DOCKER_PRIVILEGED:=1}"
 : "${DSV41_DOCKER_EXTRA_ARGS:=}"
 : "${DSV41_DOCKER_EXTRA_MOUNTS:=}"
-: "${DSV41_CONTAINER_SOURCE_ENV:=0}"
 : "${DSV41_SKIP_PATCHES:=0}"
 : "${DSV41_HOST_ROOT:=}"
-# vllm-ascend commit the patch series was written against (informational check).
-: "${DSV41_EXPECT_VLLM_ASCEND_COMMIT:=f76408ca5}"
 
 HR="$DSV41_HOST_ROOT"
 RUN_ARGS=()
@@ -67,14 +62,36 @@ need_docker() {
   "$DSV41_DOCKER_BIN" info >/dev/null 2>&1 || die "docker daemon 不可用（systemctl status docker）"
 }
 
-container_state() {
-  "$DSV41_DOCKER_BIN" inspect -f '{{.State.Status}}' "$DSV41_CONTAINER" 2>/dev/null || true
-}
-
 # ---- Memcache MetaService lifecycle -----------------------------------------
 
 kv_meta_inspect() {
   "$DSV41_DOCKER_BIN" container inspect -f "$2" "$1"
+}
+
+# Only a successful Docker inventory can establish absence after an inspect
+# error. A failed/empty inspect of a listed container must abort the operation.
+container_field() {
+  local name="$1" format="$2" value names
+  if value=$(kv_meta_inspect "$name" "$format" 2>/dev/null) && [ -n "$value" ]; then
+    printf '%s\n' "$value"
+    return 0
+  fi
+  names=$("$DSV41_DOCKER_BIN" container ls --all --format '{{.Names}}') ||
+    die "Cannot establish Docker container inventory"
+  if grep -Fxq -- "$name" <<< "$names"; then
+    die "Cannot inspect existing container $name"
+  fi
+}
+
+container_state() {
+  container_field "$DSV41_CONTAINER" '{{.State.Status}}'
+}
+
+pool_exists() {
+  local meta provider
+  meta=$(container_field "$DSV41_CONTAINER-mmc-meta" '{{.Id}}') || die "Unknown MetaService state"
+  provider=$(container_field "$DSV41_CONTAINER-mmc-provider" '{{.Id}}') || die "Unknown provider state"
+  [ -n "$meta" ] || [ -n "$provider" ]
 }
 
 kv_check_ports_free() {
@@ -100,55 +117,143 @@ kv_write_file() {
   mv -f "$tmp" "$1"
 }
 
-kv_meta_up() {
-  local image_id="$1" name="$DSV41_CONTAINER-mmc-meta" id conf owner state deadline attempt
-  conf=$(dsv41_kv_config_dir)
-  owner="$DSV41_PROJECT_ROOT:$DSV41_INSTANCE_ID"
-  if id=$(kv_meta_inspect "$name" '{{.Id}}' 2>/dev/null); then
-    if [ "$(kv_meta_inspect "$id" '{{index .Config.Labels "io.dsv41.kv.owner"}}')" != "$owner" ] ||
-       [ "$(kv_meta_inspect "$id" '{{.Image}}')" != "$image_id" ] ||
-       [ "$(kv_meta_inspect "$id" '{{index .Config.Labels "io.dsv41.kv.config"}}')" != "$conf" ] ||
-       ! dsv41_kv_configs_match "$conf"; then
-      die "MetaService $name 的归属、镜像或配置不匹配；请核对现有容器，配置变更需先 down"
-    fi
-    state=$(kv_meta_inspect "$id" '{{.State.Status}}')
-    if [ "$state" != running ]; then
-      kv_check_ports_free
-      "$DSV41_DOCKER_BIN" start "$id" >/dev/null
-    fi
-  else
-    kv_check_ports_free
-    mkdir -p "$conf"
-    dsv41_kv_meta_config | kv_write_file "$conf/mmc-meta.conf"
-    dsv41_kv_local_config | kv_write_file "$conf/mmc-local.conf"
-    id=$("$DSV41_DOCKER_BIN" run -d --pull=never --name "$name" --init --net=host --ipc=host \
-      --label "io.dsv41.kv.owner=$owner" --label "io.dsv41.kv.config=$conf" \
-      -v "$conf:/etc/dsv41-memcache:ro" -e MMC_META_CONFIG_PATH=/etc/dsv41-memcache/mmc-meta.conf \
-      --entrypoint python3 "$image_id" -c 'from memcache_hybrid import MetaService; MetaService.main()')
-  fi
+kv_identity() {
+  kv_meta_inspect "$1" '{{.Id}} {{.State.StartedAt}}'
+}
 
+kv_owned() {
+  [ "$(kv_meta_inspect "$1" '{{index .Config.Labels "io.dsv41.kv.owner"}}')" = "$DSV41_PROJECT_ROOT:$DSV41_INSTANCE_ID" ]
+}
+
+kv_expected() {
+  kv_owned "$1" &&
+    [ "$(kv_meta_inspect "$1" '{{.Image}}')" = "$DSV41_RELEASE_ID" ] &&
+    [ "$(kv_meta_inspect "$1" '{{index .Config.Labels "io.dsv41.kv.config"}}')" = "$(dsv41_kv_fingerprint)" ]
+}
+
+kv_matches() {
+  kv_expected "$1" &&
+    [ "$(kv_meta_inspect "$1" '{{.State.Status}}')" = running ]
+}
+
+kv_generation() {
+  dsv41_kv_fingerprint
+  kv_identity "$DSV41_CONTAINER-mmc-meta" || return 1
+  kv_identity "$DSV41_CONTAINER-mmc-provider" || return 1
+}
+
+kv_health() {
+  local ready="$DSV41_RESULTS/kv/$DSV41_CONTAINER/ready"
+  dsv41_kv_validate || return 1
+  [ "$DSV41_KV_OFFLOAD" = 1 ] || return 0
+  kv_matches "$DSV41_CONTAINER-mmc-meta" &&
+    kv_matches "$DSV41_CONTAINER-mmc-provider" &&
+    cmp -s "$ready" <(kv_generation) && dsv41_kv_ready
+}
+
+kv_cleanup_attempt() {
+  local id
+  for id in "${NEW_PROVIDER:-}" "${NEW_META:-}"; do
+    [ -n "$id" ] || continue
+    if kv_owned "$id"; then "$DSV41_DOCKER_BIN" rm -f "$id" >/dev/null || true; fi
+  done
+  if [ -n "${NEW_MAIN:-}" ] && main_owned "$NEW_MAIN"; then
+    "$DSV41_DOCKER_BIN" rm -f "$NEW_MAIN" >/dev/null || true
+  fi
+}
+
+check_workers_stopped() {
+  if dsv41_find_serve_pid >/dev/null || [ -n "$(dsv41_instance_pids)" ]; then
+    die "Serving processes still present, preserving pool"
+  fi
+}
+
+kv_meta_up() {
+  local image_id="$1" meta="$DSV41_CONTAINER-mmc-meta" provider="$DSV41_CONTAINER-mmc-provider"
+  local conf ready deadline
+  conf=$(dsv41_kv_config_dir)
+  ready="${conf%/*}/ready"
+  if pool_exists; then
+    if kv_health; then return 0; fi
+    # Both services normally exit on host shutdown. Never reconnect live workers.
+    if kv_expected "$meta" && kv_expected "$provider" &&
+       [ "$(kv_meta_inspect "$meta" '{{.State.Status}}')" = exited ] &&
+       [ "$(kv_meta_inspect "$provider" '{{.State.Status}}')" = exited ]; then
+      check_workers_stopped
+      kv_meta_down
+    else
+      die "Memcache 归属、镜像或配置不匹配 / provider unhealthy. Drain workers and run down first."
+    fi
+  fi
+  check_workers_stopped
+  rm -f "$ready"
+  kv_check_ports_free
+  "$DSV41_DOCKER_BIN" exec "$DSV41_CONTAINER" python3 "$SELF_DIR/host_capacity.py" \
+    "$DSV41_KV_POOL_GIB" "$DSV41_HOST_RESERVE_GIB"
+  mkdir -p "$conf"
+  dsv41_kv_meta_config | kv_write_file "$conf/mmc-meta.conf"
+  dsv41_kv_local_config | kv_write_file "$conf/mmc-local.conf"
+  dsv41_kv_local_config "$DSV41_KV_POOL_GIB" | kv_write_file "$conf/mmc-local-standalone.conf"
+
+  local -a base=(run -d --pull=never --init --net=host --ipc=host
+    --label "io.dsv41.kv.owner=$DSV41_PROJECT_ROOT:$DSV41_INSTANCE_ID"
+    --label "io.dsv41.kv.config=$(dsv41_kv_fingerprint)"
+    -v "$conf:/etc/dsv41-memcache:ro")
+  NEW_META=""
+  NEW_PROVIDER=""
+  trap kv_cleanup_attempt EXIT
+  NEW_META=$("$DSV41_DOCKER_BIN" "${base[@]}" --name "$meta" \
+    -e MMC_META_CONFIG_PATH=/etc/dsv41-memcache/mmc-meta.conf \
+    --entrypoint python3 "$image_id" -c 'from memcache_hybrid import MetaService; MetaService.main()')
   deadline=$((SECONDS + 60))
-  for ((attempt=0; attempt<60 && SECONDS<deadline; attempt++)); do
-    [ "$(kv_meta_inspect "$id" '{{.State.Status}}' 2>/dev/null)" = running ] || break
-    if dsv41_kv_meta_ready; then
-      printf '%s\n' "$conf" | kv_write_file "${conf%/*}/ready"
-      info "Memcache MetaService 就绪: ${name}，指标端口 $DSV41_KV_METRICS_PORT"
-      return 0
+  until dsv41_kv_capacity 0; do
+    if [ "$SECONDS" -ge "$deadline" ] || ! kv_matches "$NEW_META"; then
+      die "MetaService 未就绪"
     fi
     sleep 1
   done
-  die "MetaService $name 未就绪（60 秒内），请查看 docker logs $name"
+
+  RUN_ARGS=("${base[@]}" --name "$provider" --ulimit memlock=-1:-1 --ulimit nofile=1048576:1048576)
+  device_args
+  mount_host "$HR/usr/local/Ascend/driver/lib64" /usr/local/Ascend/driver/lib64 ro required
+  mount_host "$HR/usr/local/Ascend/driver/version.info" /usr/local/Ascend/driver/version.info ro required
+  mount_host "$HR/etc/hccn.conf" /etc/hccn.conf ro required
+  [ "$MISSING_REQUIRED" = 0 ] || die "Missing provider driver or hccn.conf"
+  NEW_PROVIDER=$("$DSV41_DOCKER_BIN" "${RUN_ARGS[@]}" -v "$SELF_DIR:/dsv41:ro" \
+    -e MMC_LOCAL_CONFIG_PATH=/etc/dsv41-memcache/mmc-local-standalone.conf \
+    --entrypoint bash "$image_id" /dsv41/image_env.sh python3 /dsv41/memcache_service.py)
+  deadline=$((SECONDS + 600))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    kv_matches "$NEW_PROVIDER" && kv_matches "$NEW_META" || break
+    if "$DSV41_DOCKER_BIN" logs --tail 100 "$NEW_PROVIDER" 2>&1 | grep -Fx 'DSV41 provider initialized' >/dev/null &&
+       dsv41_kv_capacity "$DSV41_KV_POOL_GIB"; then
+      kv_generation | kv_write_file "$ready"
+      trap - EXIT
+      info "Standalone Memcache ready ($DSV41_KV_POOL_GIB GiB)"
+      return 0
+    fi
+    sleep 2
+  done
+  die "Provider 未就绪 or wrong DRAM capacity"
 }
 
 kv_meta_down() {
-  local name="$DSV41_CONTAINER-mmc-meta" id owner
-  if id=$(kv_meta_inspect "$name" '{{.Id}}' 2>/dev/null); then
-    owner=$(kv_meta_inspect "$id" '{{index .Config.Labels "io.dsv41.kv.owner"}}')
-    if [ "$owner" != "$DSV41_PROJECT_ROOT:$DSV41_INSTANCE_ID" ]; then
-      warn "跳过其它实例的 MetaService $name"
-      return 0
+  local name id
+  local -a ids=()
+  # Verify the whole group first. Do not remove a healthy provider only to
+  # discover that the MetaService cannot be inspected or belongs to someone else.
+  for name in "$DSV41_CONTAINER-mmc-provider" "$DSV41_CONTAINER-mmc-meta"; do
+    id=$(container_field "$name" '{{.Id}}') || die "Unknown sidecar state for $name"
+    if [ -n "$id" ]; then
+      kv_owned "$id" || die "Cannot confirm Memcache ownership for $name"
+      ids+=("$id")
     fi
-    "$DSV41_DOCKER_BIN" rm -f "$id" >/dev/null
+  done
+  if [ "${#ids[@]}" -gt 0 ]; then
+    for id in "${ids[@]}"; do
+      "$DSV41_DOCKER_BIN" stop -t 30 "$id" >/dev/null
+      "$DSV41_DOCKER_BIN" rm "$id" >/dev/null
+    done
   fi
   rm -f "$DSV41_RESULTS/kv/$DSV41_CONTAINER/ready"
 }
@@ -183,10 +288,8 @@ mount_host() {
   RUN_ARGS+=(-v "$src:$dst${opts:+:$opts}")
 }
 
-build_run_args() {
-  local d m
-  RUN_ARGS=(run -d --name "$DSV41_CONTAINER" --init --restart unless-stopped)
-
+device_args() {
+  local d
   if [ "$DSV41_DOCKER_PRIVILEGED" = "1" ]; then
     RUN_ARGS+=(--privileged)
   else
@@ -197,6 +300,36 @@ build_run_args() {
                --cap-add SYS_NICE --cap-add IPC_LOCK)
   fi
 
+}
+
+mount_identity() {
+  printf '%s\n' "$DSV41_PROJECT_ROOT" "$DSV41_MODEL" "$DSV41_PID_DIR" "$DSV41_LOG_DIR" \
+    "$DSV41_RESULTS" "$DSV41_STATE_DIR" "$DSV41_DOCKER_PRIVILEGED" "$DSV41_DOCKER_EXTRA_ARGS" \
+    "$DSV41_DOCKER_EXTRA_MOUNTS" | sha256sum | cut -d' ' -f1
+}
+
+main_owned() {
+  [ "$("$DSV41_DOCKER_BIN" inspect -f '{{index .Config.Labels "io.dsv41.owner"}}' "$1")" = \
+    "$DSV41_PROJECT_ROOT:$DSV41_INSTANCE_ID" ]
+}
+
+check_main_owner() {
+  main_owned "$DSV41_CONTAINER" || die "Unowned container. Use the previous deployment to remove it first."
+}
+
+check_main() {
+  check_main_owner
+  [ "$("$DSV41_DOCKER_BIN" inspect -f '{{.Image}}' "$DSV41_CONTAINER")" = "$DSV41_RELEASE_ID" ] &&
+    [ "$("$DSV41_DOCKER_BIN" inspect -f '{{index .Config.Labels "io.dsv41.mounts"}}' "$DSV41_CONTAINER")" = \
+      "$(mount_identity)" ] || die "Wrong image or stale mounts, drain and recreate"
+}
+
+build_run_args() {
+  local m
+  RUN_ARGS=(run -d --pull=never --name "$DSV41_CONTAINER" --init --restart unless-stopped
+            --label "io.dsv41.owner=$DSV41_PROJECT_ROOT:$DSV41_INSTANCE_ID"
+            --label "io.dsv41.mounts=$(mount_identity)")
+  device_args
   RUN_ARGS+=(--net=host --ipc=host --pid=host
              --ulimit memlock=-1:-1 --ulimit nofile=1048576:1048576
              -w "$DSV41_PROJECT_ROOT"
@@ -212,7 +345,7 @@ build_run_args() {
   mount_same_path "$DSV41_RESULTS"
   mount_same_path "$DSV41_LOG_DIR"
   if [ -d "$DSV41_MODEL" ]; then
-    mount_same_path "$DSV41_MODEL" ro
+    RUN_ARGS+=(-v "$DSV41_MODEL:$DSV41_MODEL:ro")
   else
     warn "模型目录不存在: $DSV41_MODEL"
   fi
@@ -239,8 +372,7 @@ build_run_args() {
     RUN_ARGS+=("${extra[@]}")
   fi
 
-  # The image entrypoint sources set_env.sh and then execs its argument; an idle
-  # `sleep` is all we need — serve.sh builds its own environment.
+  # Keep the container idle. Each exec sources the vendor environment separately.
   RUN_ARGS+=(--entrypoint sleep "$DSV41_IMAGE" infinity)
 }
 
@@ -281,38 +413,45 @@ cmd_exec() {
     esac
   done
 
-  if [ "$DSV41_CONTAINER_SOURCE_ENV" = "1" ]; then
-    exec "$DSV41_DOCKER_BIN" "${args[@]}" "$DSV41_CONTAINER" bash -c '
-      source /usr/local/Ascend/ascend-toolkit/set_env.sh &&
-      source /usr/local/Ascend/cann-${CANN_VERSION}/share/info/ascendnpu-ir/bin/set_env.sh &&
-      source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1} &&
-      exec "$@"' dsv41-exec "$@"
-  fi
-  exec "$DSV41_DOCKER_BIN" "${args[@]}" "$DSV41_CONTAINER" "$@"
+  check_main
+  exec "$DSV41_DOCKER_BIN" "${args[@]}" "$DSV41_CONTAINER" bash "$SELF_DIR/image_env.sh" "$@"
 }
 
 cmd_shell() {
   cmd_exec -- bash
 }
 
-cmd_up() {
+validate_release() {
   dsv41_kv_validate
   need_docker
   "$DSV41_DOCKER_BIN" image inspect "$DSV41_IMAGE" >/dev/null 2>&1 \
     || die "本机没有镜像 ${DSV41_IMAGE}（离线环境请先 docker load -i <镜像.tar>）"
   [ -f "$DSV41_MODEL/config.json" ] || die "找不到模型: $DSV41_MODEL/config.json"
 
+  local want
+  want=$("$DSV41_DOCKER_BIN" image inspect -f '{{.Os}}/{{.Architecture}} {{.Id}}' "$DSV41_IMAGE")
+  [ "$want" = "linux/arm64 $DSV41_RELEASE_ID" ] || die "Require pinned v0.35.0rc1-a3 linux/arm64 image"
+  [ "$DSV41_SKIP_PATCHES" = 0 ] || die "Patch bypass is unsupported"
+  case "$DSV41_STATE_DIR" in *v035rc1*) ;; *) die "Use a fresh v035rc1 state directory" ;; esac
+}
+
+cmd_up() {
   local state
+  NEW_MAIN="" NEW_PROVIDER="" NEW_META=""
+  validate_release
   state=$(container_state)
+  if [ -n "$state" ]; then check_main; fi
   case "$state" in
     running)
       info "容器 $DSV41_CONTAINER 已在运行"
       ;;
     "")
+      DSV41_IMAGE="$DSV41_RELEASE_ID"
       build_run_args
       [ "$MISSING_REQUIRED" = "0" ] || die "缺少必需的 Ascend 驱动挂载源（见上方告警），无法创建容器"
       info "创建容器 $DSV41_CONTAINER (镜像 $DSV41_IMAGE)"
-      "$DSV41_DOCKER_BIN" "${RUN_ARGS[@]}" >/dev/null
+      NEW_MAIN=$("$DSV41_DOCKER_BIN" "${RUN_ARGS[@]}")
+      trap kv_cleanup_attempt EXIT
       ;;
     *)
       info "启动已存在的容器 $DSV41_CONTAINER (状态: $state)"
@@ -327,52 +466,47 @@ cmd_up() {
   done
   "$DSV41_DOCKER_BIN" exec "$DSV41_CONTAINER" true >/dev/null 2>&1 || die "容器启动后不可 exec"
 
-  local want have
-  want=$("$DSV41_DOCKER_BIN" image inspect -f '{{.Id}}' "$DSV41_IMAGE" 2>/dev/null || true)
-  have=$("$DSV41_DOCKER_BIN" inspect -f '{{.Image}}' "$DSV41_CONTAINER" 2>/dev/null || true)
-  if [ "$DSV41_KV_OFFLOAD" = 1 ] && { [ -z "$want" ] || [ "$want" != "$have" ]; }; then
-    die "KV offload 需要推理容器使用本机 $DSV41_IMAGE 的镜像 ID；请先核对镜像并 recreate"
-  fi
-  if [ -n "$want" ] && [ "$want" != "$have" ]; then
-    warn "容器所用镜像与本机 $DSV41_IMAGE 不一致；如需切换请 recreate"
-  fi
-
-  local head
-  head=$("$DSV41_DOCKER_BIN" exec "$DSV41_CONTAINER" git -C /vllm-workspace/vllm-ascend rev-parse HEAD 2>/dev/null || true)
-  case "$head" in
-    "$DSV41_EXPECT_VLLM_ASCEND_COMMIT"*) info "vllm-ascend 提交 ${head:0:9} 与补丁基线一致" ;;
-    *) warn "容器内 vllm-ascend 提交为 '${head:-unknown}'，补丁基线为 ${DSV41_EXPECT_VLLM_ASCEND_COMMIT}；apply_patches.sh 可能冲突" ;;
-  esac
-
-  if [ "$DSV41_SKIP_PATCHES" != "1" ]; then
-    info "应用补丁（幂等）"
-    "$DSV41_DOCKER_BIN" exec -e DSV41_ROOTFS=/ -w "$DSV41_PROJECT_ROOT" "$DSV41_CONTAINER" \
-      bash "$SELF_DIR/apply_patches.sh" apply
-  fi
+  check_main
+  "$DSV41_DOCKER_BIN" exec -w "$DSV41_PROJECT_ROOT" "$DSV41_CONTAINER" \
+    bash "$SELF_DIR/image_env.sh" python3 "$SELF_DIR/patch_install.py" --rootfs / apply
   if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
-    kv_meta_up "$want"
+    kv_meta_up "$DSV41_RELEASE_ID"
+  elif pool_exists; then
+    die "Drain and run container-down before disabling an existing KV pool"
   fi
+  trap - EXIT
   info "✅ 容器就绪: $DSV41_CONTAINER"
+}
+
+stop_main_and_pool() {
+  local action="$1" state id
+  state=$(container_state) || die "Unknown serving container state"
+  if [ -n "$state" ]; then
+    id=$(kv_meta_inspect "$DSV41_CONTAINER" '{{.Id}}') || die "Cannot identify serving container"
+    [ -n "$id" ] && main_owned "$id" || die "Unowned serving container"
+    info "Stopping $DSV41_CONTAINER before pool teardown"
+    "$DSV41_DOCKER_BIN" stop -t 30 "$id" >/dev/null
+    if [ "$action" = recreate ]; then
+      "$DSV41_DOCKER_BIN" rm "$id" >/dev/null
+    fi
+  fi
+  state=$(container_state) || die "Cannot confirm serving container shutdown"
+  case "$state" in
+    ""|exited|created) ;;
+    *) die "Serving container still active, preserving pool" ;;
+  esac
+  check_workers_stopped
+  kv_meta_down
 }
 
 cmd_down() {
   need_docker
-  if [ -z "$(container_state)" ]; then
-    info "容器 $DSV41_CONTAINER 不存在"
-  else
-    info "停止容器 ${DSV41_CONTAINER}（容器内的 vLLM / router 会随之终止；其它容器和进程不受影响）"
-    "$DSV41_DOCKER_BIN" stop -t 30 "$DSV41_CONTAINER" >/dev/null
-  fi
-  kv_meta_down
+  stop_main_and_pool down
 }
 
 cmd_recreate() {
-  need_docker
-  if [ -n "$(container_state)" ]; then
-    info "删除容器 $DSV41_CONTAINER"
-    "$DSV41_DOCKER_BIN" rm -f "$DSV41_CONTAINER" >/dev/null
-  fi
-  kv_meta_down
+  validate_release
+  stop_main_and_pool recreate
   cmd_up
 }
 
@@ -384,12 +518,24 @@ cmd_status() {
     echo "container: 不存在 ($DSV41_CONTAINER)"
     return 0
   fi
+  if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
+    kv_health && echo "Standalone pool ready" || echo "Standalone pool unavailable"
+  fi
   echo "container: $state ($DSV41_CONTAINER)"
   echo "image    : $("$DSV41_DOCKER_BIN" inspect -f '{{.Config.Image}}' "$DSV41_CONTAINER" 2>/dev/null)"
   echo "started  : $("$DSV41_DOCKER_BIN" inspect -f '{{.State.StartedAt}}' "$DSV41_CONTAINER" 2>/dev/null)"
 }
 
 case "${1:-status}" in
+  up|down|recreate)
+    mkdir -p "$DSV41_RESULTS/kv"
+    exec 9>"$DSV41_RESULTS/kv/$DSV41_CONTAINER.lock"
+    flock -n 9 || die "Another container operation is active"
+    ;;
+esac
+
+case "${1:-status}" in
+  pool-health) kv_health ;;
   up)         cmd_up ;;
   down)       cmd_down ;;
   recreate)   cmd_recreate ;;

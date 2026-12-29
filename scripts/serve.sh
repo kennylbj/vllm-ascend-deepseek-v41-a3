@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-# serve.sh — start / stop / inspect the DeepSeek-V4.1-Flash-1017-w8a8 server
+# serve.sh — start / stop / inspect the DeepSeek-V4.1-Flash-1214-w4a8-Ascend server
 #
 # Production configuration baked in:
-#   * vLLM Ascend v0.34.0rc1 (DSV41_RUNTIME=docker container; the native rootfs
+#   * vLLM Ascend v0.35.0rc1 (DSV41_RUNTIME=docker container; the native rootfs
 #     path has not been validated on this version)
 #   * DP4 / TP4 on one 8-card A3 node (16 dies), expert parallel
 #   * DSpark speculative decoding (K=5)
@@ -11,7 +11,7 @@
 #   * 360448-token context (DSV41_MAX_MODEL_LEN), prefix caching with sparse
 #     sliding-window checkpoints (DSV41_PREFIX_CACHE_RETENTION_INTERVAL=4096),
 #     engram CPU offload / DP shared memory, prompt_tokens_details in usage
-#   * optional Bearer-token authentication (--api-key)
+#   * Bearer-token authentication via VLLM_API_KEY
 #
 # Usage:
 #   bash scripts/serve.sh                 # start in background
@@ -73,7 +73,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_ROUTER_PREFILL_WEIGHT:=0.5}"         # weight of prompt tokens already queued for prefill
 : "${DSV41_ROUTER_LOAD_INTERVAL:=2}"            # seconds between /metrics scrapes (0 disables)
 
-RUN_ID="dsv41rc1-$(date +%Y%m%d_%H%M%S)"
+RUN_ID="dsv41rc1-$(date +%Y%m%d_%H%M%S)-$$"
 LOG_FILE="$DSV41_RESULTS/serve_${RUN_ID}.log"
 
 stop_router() {
@@ -101,6 +101,11 @@ start_router() {
       rargs+=(--kv-events "tcp://127.0.0.1:$((DSV41_KV_EVENTS_BASE_PORT + i))")
     fi
   done
+  rargs+=(--drain-file "$DSV41_DRAIN_FILE")
+  if [ "$DSV41_SWA_BOUNDED_REPLAY" = 1 ]; then rargs+=(--replay-tokens 128); fi
+  if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
+    rargs+=(--pool-ready "$(dsv41_kv_config_dir)/../ready")
+  fi
   if [ -f "$DSV41_ROUTER_LOG" ] && [ "$(stat -c%s "$DSV41_ROUTER_LOG" 2>/dev/null || echo 0)" -gt 10485760 ]; then
     mv -f "$DSV41_ROUTER_LOG" "$DSV41_ROUTER_LOG.1"
   fi
@@ -147,12 +152,113 @@ if [ "${STATUS:-0}" = "1" ]; then
   fi
   curl -s --noproxy '*' --max-time 5 "http://127.0.0.1:$DSV41_PORT/health" \
     -o /dev/null -w "health: HTTP %{http_code}\n" 2>/dev/null || echo "health: 不可达"
+  if [ "$DSV41_RUNTIME" = docker ] && [ "$DSV41_KV_OFFLOAD" = 1 ]; then
+    bash "$SELF_DIR/container.sh" pool-health || dsv41_kv_error "Standalone provider unavailable"
+  fi
   exit 0
 fi
+
+# ---- compose arguments -----------------------------------------------------
+SPEC_JSON=$(printf '{"num_speculative_tokens":%s,"method":"dspark","enforce_eager":false}' "$DSV41_SPEC_TOKENS")
+COMP_JSON=$(printf '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[%s]}' "$DSV41_CUDAGRAPH_SIZES")
+LOADER_JSON=$(printf '{"enable_multithread_load":true,"num_threads":%s}' "$DSV41_LOADER_THREADS")
+ADDITIONAL_JSON='{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false,"enable_super_kernel":false},"multistream_overlap_shared_expert":true,"multistream_engram_overlap":false,"enable_fused_mc2":0,"enable_shared_expert_dp":false,"enable_flashcomm1":false,"weight_nz_mode":1}'
+for knob in VLLM_ASCEND_ENABLE_FLASHCOMM1 VLLM_ASCEND_ENABLE_FUSED_MC2 VLLM_ASCEND_ENABLE_SHARED_EXPERT_DP VLLM_ASCEND_MULTISTREAM_ENGRAM_OVERLAP; do
+  case "${!knob:-0}" in 0|false|False) ;; *) dsv41_kv_error "Conflicting $knob" ;; esac
+done
+ENGRAM_JSON='{"cpu_offload":true,"dp_shared_memory":true}'
+
+ARGS=(
+  serve "$DSV41_MODEL"
+  --host "$DSV41_HOST"
+  --max-model-len "$DSV41_MAX_MODEL_LEN"
+  --max-num-batched-tokens "$DSV41_MAX_NUM_BATCHED_TOKENS"
+  --served-model-name "$DSV41_SERVED_NAME"
+  --gpu-memory-utilization "$DSV41_GPU_MEM_UTIL"
+  --max-num-seqs "$DSV41_MAX_NUM_SEQS"
+  --tensor-parallel-size "$DSV41_TP"
+  --tokenizer-mode "$DSV41_TOKENIZER_MODE"
+  --reasoning-parser "$DSV41_REASONING_PARSER"
+  --tool-call-parser "$DSV41_TOOL_CALL_PARSER"
+  --enable-auto-tool-choice
+  --safetensors-load-strategy "$DSV41_SAFETENSORS_LOAD_STRATEGY"
+  --model-loader-extra-config "$LOADER_JSON"
+  --quantization ascend
+  --block-size "$DSV41_BLOCK_SIZE"
+  --compilation-config "$COMP_JSON"
+  --speculative-config "$SPEC_JSON"
+  --engram-config "$ENGRAM_JSON"
+  --additional-config "$ADDITIONAL_JSON"
+  # Keep periodic checkpoints for cacheable groups in both modes.
+  --prefix-cache-retention-interval "$DSV41_PREFIX_CACHE_RETENTION_INTERVAL"
+)
+
+if [ "$DSV41_LB_MODE" = "external" ]; then
+  ARGS+=(
+    --data-parallel-size "$DSV41_DP"
+    --data-parallel-size-local "$DSV41_DP"
+    --data-parallel-multi-port-external-lb
+    --port "$DSV41_DP_BASE_PORT"
+    --data-parallel-supervisor-port "$DSV41_DP_SUPERVISOR_PORT"
+  )
+  if [ "$DSV41_KV_EVENTS" = "1" ]; then
+    KV_JSON=$(printf '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:%s","topic":"kv-events"}' "$DSV41_KV_EVENTS_BASE_PORT")
+    ARGS+=(--kv-events-config "$KV_JSON")
+  fi
+else
+  ARGS+=(--data-parallel-size "$DSV41_DP" --port "$DSV41_PORT")
+fi
+dsv41_kv_validate
+if [ "$DSV41_SWA_BOUNDED_REPLAY" = 1 ]; then
+  ARGS+=(--swa-bounded-replay)
+else
+  ARGS+=(--no-swa-bounded-replay)
+fi
+[ "$DSV41_ENABLE_EXPERT_PARALLEL" = "1" ] && ARGS+=(--enable-expert-parallel)
+[ "$DSV41_ENABLE_PREFIX_CACHING" = "1" ] && ARGS+=(--enable-prefix-caching)
+[ "$DSV41_ENABLE_PROMPT_TOKENS_DETAILS" = "1" ] && ARGS+=(--enable-prompt-tokens-details)
+# Only valueless logging options are safe here. Unknown arguments may contain
+# credentials, aliases or nested config overrides. Never echo rejected input.
+if [[ "$DSV41_EXTRA_SERVE_ARGS" == *$'\n'* ]]; then
+  dsv41_kv_error "Multiline extra arguments are unsupported"
+fi
+read -r -a EXTRA <<< "$DSV41_EXTRA_SERVE_ARGS"
+for arg in ${EXTRA[@]+"${EXTRA[@]}"}; do
+  case "${arg//_/-}" in
+    --disable-uvicorn-access-log|--enable-request-id-headers) ARGS+=("${arg//_/-}") ;;
+    *) dsv41_kv_error "Unsupported DSV41_EXTRA_SERVE_ARGS option. Use the dedicated settings." ;;
+  esac
+done
+
+if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
+    KV_TRANSFER_JSON=$(printf '{"kv_connector":"AscendStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"memcache","use_layerwise":false,"load_async":false,"lookup_rpc_port":"%s"}}' "$DSV41_PORT")
+    ARGS+=(--kv-transfer-config "$KV_TRANSFER_JSON")
+fi
+
+# Hash the effective argv without credentials. Include file contents
+# so a patch or checkpoint revision invalidates the compiled graph namespace.
+cache_identity() {
+  {
+    printf '%s\0' "$DSV41_RELEASE_ID" "$DSV41_USE_V2" "$DSV41_HCCL_BUFFSIZE" \
+      "$DSV41_HCCL_OP_EXPANSION_MODE" "${ARGS[@]}"
+    (cd "$SELF_DIR" && export LC_ALL=C && sha256sum x0ken0-1214.sha256 patches/*/series.conf patches/*/*.patch)
+  } | sha256sum | cut -d' ' -f1
+}
+case "${1:-}" in
+  print-args)
+    printf '%s\n' "${ARGS[@]}"
+    exit 0 ;;
+  fingerprint) cache_identity; exit 0 ;;
+esac
+
+dsv41_require_profile
 
 # ---- container runtime hand-off ----------------------------------------------
 # Everything below needs the image's Python / CANN, so with DSV41_RUNTIME=docker
 # it runs inside the container (no-op on the native runtime or when already inside).
+if [ "$DSV41_RUNTIME" = docker ] && ! dsv41_in_container && [ "$DSV41_KV_OFFLOAD" = 1 ]; then
+  bash "$SELF_DIR/container.sh" pool-health || dsv41_kv_error "Memcache provider generation or capacity mismatch"
+fi
 dsv41_reexec_in_container "$SELF_DIR/serve.sh" "$@"
 
 # ---- preflight -------------------------------------------------------------
@@ -178,7 +284,7 @@ if [ -z "$CANN" ] || [ ! -d "$CANN" ]; then
 fi
 if [ ! -f "$DSV41_MODEL/config.json" ]; then
   echo "[serve] ❌ 找不到模型: $DSV41_MODEL/config.json" >&2
-  echo "[serve]    设置 DSV41_MODEL 指向 DeepSeek-V4.1-Flash-1017-w8a8 权重目录" >&2
+  echo "[serve]    设置 DSV41_MODEL 指向 DeepSeek-V4.1-Flash-1214-w4a8-Ascend 权重目录" >&2
   exit 1
 fi
 
@@ -219,8 +325,18 @@ if [ "${DSV41_ALLOW_MULTI:-0}" != "1" ] && [ "${ROUTER_RESTART:-0}" != "1" ] && 
   done
 fi
 
-# Warn (do not silently disable auth) when the server would be unauthenticated.
+# A missing secret must not expose an unauthenticated Docker service.
+if [ "$DSV41_RUNTIME" = docker ] && [ "$DSV41_API_KEY" = change-me-to-a-long-random-string ]; then
+  echo "Replace the example API key before starting Docker serving" >&2
+  exit 1
+fi
 if [ -z "$DSV41_API_KEY" ]; then
+  if [ "$DSV41_RUNTIME" = docker ] && [ "${DSV41_PROBE:-0}" != 1 ]; then
+    case "$DSV41_HOST" in
+      127.0.0.1|::1) ;;
+      *) echo "DSV41_API_KEY is required for non-loopback Docker serving" >&2; exit 1 ;;
+    esac
+  fi
   echo "[serve] ⚠ 未设置 DSV41_API_KEY：服务将不带鉴权，请仅在可信网络内使用" >&2
 fi
 
@@ -231,9 +347,9 @@ export VLLM_ENGINE_READY_TIMEOUT_S="$DSV41_ENGINE_READY_TIMEOUT_S"
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_BUFFSIZE="$DSV41_HCCL_BUFFSIZE"
 export HCCL_OP_EXPANSION_MODE="$DSV41_HCCL_OP_EXPANSION_MODE"
-# v0.34.0 has only Model Runner V2.
+# v0.35.0 has only Model Runner V2.
 if [ "$DSV41_USE_V2" != "1" ]; then
-  echo "[serve] ❌ DSV41_USE_V2=$DSV41_USE_V2 不再支持：v0.34.0rc1 只有 Model Runner V2" >&2
+  echo "[serve] ❌ DSV41_USE_V2=$DSV41_USE_V2 不再支持：v0.35.0rc1 只有 Model Runner V2" >&2
   exit 1
 fi
 
@@ -250,7 +366,7 @@ export DSV41_PROC_TAG="$DSV41_INSTANCE_ID"
 
 # ---- rootfs Python + CANN --------------------------------------------------
 export PYTHONHOME="$PYTHON_HOME_DIR"
-export PYTHONPATH="$RFS/vllm-workspace/vllm-ascend:$RFS/vllm-workspace/vllm"
+export PYTHONPATH="$RFS/vllm-workspace/vllm-ascend:$RFS/vllm-workspace/vllm:${PYTHONPATH:-}"
 # Use the concrete cann-<version> directory, not the ascend-toolkit/latest symlink:
 # the driver performs a host-path check that fails through the symlink.
 export ASCEND_HOME_PATH="$CANN"
@@ -261,91 +377,44 @@ export LD_LIBRARY_PATH="$CANN/lib64:$CANN/lib64/plugin/opskernel:$CANN/lib64/plu
 export PATH="$CANN/bin:$PYTHON_HOME_DIR/bin:${PATH:-}"
 export PYTHONPATH="$CANN/python/site-packages:$PYTHONPATH"
 
+unset MMC_META_CONFIG_PATH MMC_LOCAL_CONFIG_PATH
+if [ "$DSV41_RUNTIME" = docker ]; then
+  [ "$CANN" = /usr/local/Ascend/cann-9.3.0.P253 ] && [ "$PYTHON_HOME_DIR" = /usr/local/python3.12.13 ] ||
+    dsv41_kv_error "Unexpected CANN/Python path"
+  "$PY" "$SELF_DIR/patch_install.py" --rootfs / verify || dsv41_kv_error "补丁校验失败"
+  "$PY" "$SELF_DIR/checkpoint.py" "$DSV41_MODEL" "$DSV41_RESULTS/x0ken0-1214.pin"
+  "$PY" - <<'PY'
+from importlib.util import find_spec
+from pathlib import Path
+for package in ("vllm", "vllm_ascend"):
+    expected = Path("/vllm-workspace") / package.replace("_", "-") / package
+    if Path(find_spec(package).origin).resolve().parent != expected:
+        raise SystemExit("Unexpected import path for " + package)
+PY
+fi
+
 # Environment probe:  DSV41_PROBE=1 bash scripts/serve.sh
 # Imports the stack with the exact serving environment (rootfs/container Python,
 # CANN, host driver libs), prints versions and the visible NPU count, and exits.
 if [ "${DSV41_PROBE:-0}" = "1" ]; then
+  if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
+    MMC_LOCAL_CONFIG_PATH="$(dsv41_kv_config_dir)/mmc-local.conf" \
+      timeout -k 10 90 "$PY" "$SELF_DIR/memcache_service.py" probe
+  fi
   exec "$PY" -c '
 import torch, torch_npu
 print("torch", torch.__version__, "torch_npu", torch_npu.__version__)
 print("npu_count", torch.npu.device_count())
+if torch.npu.device_count() != 16:
+    raise SystemExit("Expected 16 A3 logical devices")
 import vllm, vllm_ascend
 print("vllm", vllm.__version__, "vllm_ascend", getattr(vllm_ascend, "__version__", "?"))
 '
 fi
 
-# ---- compose arguments -----------------------------------------------------
-SPEC_JSON=$(printf '{"num_speculative_tokens":%s,"method":"dspark","enforce_eager":false}' "$DSV41_SPEC_TOKENS")
-COMP_JSON=$(printf '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[%s]}' "$DSV41_CUDAGRAPH_SIZES")
-LOADER_JSON=$(printf '{"enable_multithread_load":true,"num_threads":%s}' "$DSV41_LOADER_THREADS")
-ADDITIONAL_JSON='{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false},"multistream_overlap_shared_expert":true}'
-ENGRAM_JSON='{"cpu_offload":true,"dp_shared_memory":true}'
-
-ARGS=(
-  serve "$DSV41_MODEL"
-  --host "$DSV41_HOST"
-  --max-model-len "$DSV41_MAX_MODEL_LEN"
-  --max-num-batched-tokens "$DSV41_MAX_NUM_BATCHED_TOKENS"
-  --served-model-name "$DSV41_SERVED_NAME"
-  --gpu-memory-utilization "$DSV41_GPU_MEM_UTIL"
-  --max-num-seqs "$DSV41_MAX_NUM_SEQS"
-  --tensor-parallel-size "$DSV41_TP"
-  --tokenizer-mode "$DSV41_TOKENIZER_MODE"
-  --reasoning-parser "$DSV41_REASONING_PARSER"
-  --tool-call-parser "$DSV41_TOOL_CALL_PARSER"
-  --enable-auto-tool-choice
-  --safetensors-load-strategy "$DSV41_SAFETENSORS_LOAD_STRATEGY"
-  --model-loader-extra-config "$LOADER_JSON"
-  --quantization ascend
-  --block-size "$DSV41_BLOCK_SIZE"
-  --compilation-config "$COMP_JSON"
-  --speculative-config "$SPEC_JSON"
-  --engram-config "$ENGRAM_JSON"
-  --additional-config "$ADDITIONAL_JSON"
-  # Both differ from the v0.34.0 defaults (bounded replay on, interval 0).
-  --no-swa-bounded-replay
-  --prefix-cache-retention-interval "$DSV41_PREFIX_CACHE_RETENTION_INTERVAL"
-)
-
-if [ "$DSV41_LB_MODE" = "external" ]; then
-  ARGS+=(
-    --data-parallel-size "$DSV41_DP"
-    --data-parallel-size-local "$DSV41_DP"
-    --data-parallel-multi-port-external-lb
-    --port "$DSV41_DP_BASE_PORT"
-    --data-parallel-supervisor-port "$DSV41_DP_SUPERVISOR_PORT"
-  )
-  if [ "$DSV41_KV_EVENTS" = "1" ]; then
-    KV_JSON=$(printf '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:%s","topic":"kv-events"}' "$DSV41_KV_EVENTS_BASE_PORT")
-    ARGS+=(--kv-events-config "$KV_JSON")
-  fi
-else
-  ARGS+=(--data-parallel-size "$DSV41_DP" --port "$DSV41_PORT")
-fi
-[ -n "$DSV41_API_KEY" ] && ARGS+=(--api-key "$DSV41_API_KEY")
-[ "$DSV41_ENABLE_EXPERT_PARALLEL" = "1" ] && ARGS+=(--enable-expert-parallel)
-[ "$DSV41_ENABLE_PREFIX_CACHING" = "1" ] && ARGS+=(--enable-prefix-caching)
-[ "$DSV41_ENABLE_PROMPT_TOKENS_DETAILS" = "1" ] && ARGS+=(--enable-prompt-tokens-details)
-if [ -n "${DSV41_EXTRA_SERVE_ARGS// /}" ]; then
-  # Deliberately simple word splitting: do not put spaces inside a value here.
-  # shellcheck disable=SC2206
-  EXTRA=( $DSV41_EXTRA_SERVE_ARGS )
-  ARGS+=("${EXTRA[@]}")
-fi
-
-if [ "${ROUTER_RESTART:-0}" != "1" ]; then
-  dsv41_kv_validate
-  if [ "$DSV41_KV_OFFLOAD" = "1" ]; then
-    for arg in "${ARGS[@]}"; do
-      case "$arg" in
-        --kv-transfer-config|--kv-transfer-config=*|--kv-offloading-size|--kv-offloading-size=*|--no-enable-prefix-caching|--swa-bounded-replay)
-          dsv41_kv_error "KV offload 与额外参数 $arg 冲突"
-          ;;
-      esac
-    done
+if [ "${ROUTER_RESTART:-0}" != "1" ] && [ "$DSV41_KV_OFFLOAD" = "1" ]; then
     kv_conf=$(dsv41_kv_config_dir)
-    if [ "$(cat "${kv_conf%/*}/ready" 2>/dev/null || true)" != "$kv_conf" ] ||
-       ! dsv41_kv_configs_match "$kv_conf" || ! dsv41_kv_meta_ready; then
+    if ! dsv41_kv_ready; then
       dsv41_kv_error "Memcache 配置不匹配或 MetaService 未就绪；请以同一配置运行 container.sh up"
     fi
 
@@ -361,9 +430,6 @@ if spec is None or not spec.submodule_search_locations:
 print(Path(next(iter(spec.submodule_search_locations))) / "lib")
 ')
     export LD_LIBRARY_PATH="$kv_lib:$LD_LIBRARY_PATH"
-    # Without the lookup patch one failed Memcache query stops the engine.
-    bash "$SELF_DIR/apply_patches.sh" verify ||
-      dsv41_kv_error "补丁校验失败；请运行 container.sh up 应用补丁"
     "$PY" - <<'PY'
 from importlib.metadata import version
 
@@ -371,18 +437,31 @@ from memcache_hybrid import DistributedObjectStore
 
 print(f"[kv] memcache-hybrid {version('memcache-hybrid')}, memfabric-hybrid {version('memfabric-hybrid')}")
 PY
-    KV_TRANSFER_JSON=$(printf '{"kv_connector":"AscendStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backend":"memcache","use_layerwise":false,"lookup_rpc_port":"%s"}}' "$DSV41_PORT")
-    ARGS+=(--kv-transfer-config "$KV_TRANSFER_JSON")
-    echo "[kv] host_shm DRAM=${DSV41_KV_DRAM_GIB_PER_WORKER}GiB/worker，metrics=127.0.0.1:$DSV41_KV_METRICS_PORT"
-  fi
+    echo "[kv] device_sdma DRAM=${DSV41_KV_POOL_GIB}GiB/node，metrics=127.0.0.1:$DSV41_KV_METRICS_PORT"
 fi
+
+if [ "$DSV41_RUNTIME" = docker ] && [ "${ROUTER_RESTART:-0}" != 1 ]; then
+  # A healthy provider has already allocated its pool. Recheck the remaining
+  # budget on every load, including worker-only restarts and pool-off launches.
+  "$PY" "$SELF_DIR/host_capacity.py" 0 "$DSV41_HOST_RESERVE_GIB"
+  cache_id=$(cache_identity)
+  export VLLM_CACHE_ROOT="/root/.cache/vllm/$cache_id"
+  export TORCHINDUCTOR_CACHE_DIR="$VLLM_CACHE_ROOT/inductor"
+  export TRITON_CACHE_DIR="$VLLM_CACHE_ROOT/triton"
+  echo "[serve] compilation cache $cache_id"
+  printf '%s %s\n' "$RUN_ID" "$cache_id" > "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run.$$"
+  mv -f "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run.$$" "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run"
+fi
+# The pinned vLLM middleware reads this when --api-key is absent. Keep
+# secrets out of process arguments and override any inherited vLLM key.
+export VLLM_API_KEY="$DSV41_API_KEY"
 
 # ---- launch ----------------------------------------------------------------
 echo "[serve] runtime=$DSV41_RUNTIME ROOTFS=$DSV41_ROOTFS instance=$DSV41_INSTANCE_ID offline=$DSV41_OFFLINE"
 echo "[serve] model=$DSV41_MODEL tp=$DSV41_TP dp=$DSV41_DP port=$DSV41_PORT served=$DSV41_SERVED_NAME"
-echo "[serve] api-key: $([ -n "$DSV41_API_KEY" ] && echo "已启用 (len=${#DSV41_API_KEY})" || echo "未启用 (仅限内网)")"
+echo "[serve] api-key: $([ -n "$DSV41_API_KEY" ] && echo "已启用" || echo "未启用 (仅限内网)")"
 echo "[serve] DSpark K=$DSV41_SPEC_TOKENS FULL_DECODE_ONLY max_len=$DSV41_MAX_MODEL_LEN prompt_tokens_details=$DSV41_ENABLE_PROMPT_TOKENS_DETAILS"
-echo "[serve] prefix cache: retention_interval=$DSV41_PREFIX_CACHE_RETENTION_INTERVAL swa_bounded_replay=off"
+echo "[serve] prefix cache: retention_interval=$DSV41_PREFIX_CACHE_RETENTION_INTERVAL swa_bounded_replay=$DSV41_SWA_BOUNDED_REPLAY"
 echo "[serve] engram: cpu_offload=true dp_shared_memory=true"
 echo "[serve] 日志：$LOG_FILE"
 

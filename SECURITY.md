@@ -25,8 +25,14 @@ provides no tenant isolation, no request accounting and no rate limiting.
   block startup for loopback-only testing.
 - The server speaks plain HTTP and bearer tokens are sent in clear text.
   Use it only on trusted links and trusted networks.
-- Do not put the API key in shell history, committed config or logs. Prefer an
-  environment file with `0600` permissions or a secret manager.
+- Keep keys out of command arguments, shell history, committed config and logs.
+  Create files with `umask 077` before entering secrets. The launcher checks
+  `config/dsv41.env` and `config/dsv41.local.env` before sourcing them and
+  checks `/etc/dsv41.env` on the host during systemd invocation. Use regular
+  files owned by the service user with mode `0600` or `0400`. Symlinks are rejected.
+  Correct permissions on existing files and rotate any key exposed previously.
+- Restrict supervisor, rank and router management endpoints to trusted hosts.
+  `/router/ready` can return 200 while drained. Use `/health` for admission.
 
 ## Resource exhaustion
 
@@ -39,8 +45,8 @@ shared.
 
 Scripts run as root to access NPU devices and the rootfs. Consequences:
 
-- `scripts/kill_vllm.sh` terminates vLLM processes on the whole node by default.
-  Set `DSV41_CLEAN_ALL_VLLM=0` when sharing the node.
+- Keep `DSV41_CLEAN_ALL_VLLM=0` for instance-scoped cleanup. Setting it to 1
+  also targets unrelated VLLM workers on the node.
 - Config files are sourced as shell. Only edit files you trust; do not point
   `DSV41_PROJECT_ROOT/config` at world-writable locations.
 - The rootfs is extracted from a remote registry. Layer content is verified

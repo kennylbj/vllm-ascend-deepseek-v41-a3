@@ -1,3 +1,5 @@
+> 原生 rootfs 路径尚未验收。生产使用[离线 Docker 部署](offline-deployment.md)。
+
 # 部署指南
 
 本文从一台空白的 8×Ascend 910C（A3）节点开始，完成 rootfs 解包、权重准备、
@@ -16,7 +18,7 @@
 | 架构 | aarch64 | `uname -m` |
 | NPU | 8×910C（16 die），驱动可用 | `npu-smi info` |
 | 权限 | root（或可访问 NPU 设备与 rootfs 目录） | `id -u` |
-| 磁盘 | 权重 ≈ 728 GB；rootfs ≈ 21 GB（外加 25 GB 临时空间） | `df -h /cache /models` |
+| 磁盘 | 权重 ≈ 490 GiB；rootfs ≈ 21 GB（外加 25 GB 临时空间） | `df -h /cache /models` |
 | 端口 | 8020–8025（external 模式）+ 5557–5560 未被占用 | `ss -ltnp \| grep -E ':(802[0-5]\|555[7-9]\|5560)'` |
 | 内存 | 建议 ≥ 1 TB（Engram CPU offload + 权重页缓存） | `free -g` |
 
@@ -39,40 +41,43 @@ bash scripts/kill_vllm.sh --dry-run     # 只列出会处理哪些进程
 git clone <repo-url> vllm-ascend-deepseek-v41-a3
 cd vllm-ascend-deepseek-v41-a3
 
-cp config/dsv41.env.example config/dsv41.local.env
+(umask 077 && cp -n config/dsv41.env.example config/dsv41.local.env)
+chmod 600 config/dsv41.local.env
 $EDITOR config/dsv41.local.env
 ```
 
 `config/dsv41.local.env` 至少修改：
 
 ```bash
-DSV41_ROOTFS=/cache/dsv41-v034rc1-rootfs
-DSV41_MODEL=/models/DeepSeek-V4.1-Flash-1017-w8a8
+DSV41_ROOTFS=/cache/dsv41-v035rc1-rootfs
+DSV41_MODEL=/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend
 DSV41_API_KEY=<长随机字符串>      # 生成: openssl rand -hex 32
 ```
 
 配置优先级：**导出的环境变量 > `config/dsv41.local.env` > `config/dsv41.env` > 脚本默认值**。
-所有脚本都会自动 source 这两个文件。
+脚本加载配置前会检查文件。两份配置及 systemd 的 `/etc/dsv41.env` 均须为服务用户所有的普通文件，权限 `0600` 或 `0400`，禁止软链接。
+
+Docker 参数调整见[离线运维流程](offline-deployment.md#更新服务参数)。先摘流、停止托管并用旧配置执行 `make drain-stop`。关闭池或改为内置均衡须显式设置 `DSV41_ALLOW_REDUCED_PROFILE=1`。
 
 ---
 
 ## 2. 准备权重
 
-权重发布页：ModelScope `Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8`
-（W8A8_DYNAMIC，142 个 `quant_model_weights-*.safetensors`，约 728 GB）。
+已部署节点沿用原目录。新下载需按发布页校验并重组两张 Engram 表。权重发布页：ModelScope `x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend`
+（W4A8 路由专家，73 个 `quant_model_weights-*.safetensors`，约 490 GiB）。
 
 ```bash
 pip install modelscope
-modelscope download --model Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8 \
-  --local_dir models/DeepSeek-V4.1-Flash-1017-w8a8
+modelscope download --model x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend \
+  --local_dir models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend
 ```
 
 若 `DSV41_MODEL` 指向其它位置，把它复制/软链过去即可。校验：
 
 ```bash
-ls models/DeepSeek-V4.1-Flash-1017-w8a8/config.json
-ls models/DeepSeek-V4.1-Flash-1017-w8a8/quant_model_weights-*.safetensors | wc -l   # 142
-du -sh models/DeepSeek-V4.1-Flash-1017-w8a8                                          # ≈728G
+ls models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend/config.json
+ls models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend/quant_model_weights-*.safetensors | wc -l   # 73 个主干分片，索引共 83 个分片
+du -sh models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend                                          # 约 490 GiB（重组后，不计原始分片）
 ```
 
 建议：
@@ -85,7 +90,7 @@ du -sh models/DeepSeek-V4.1-Flash-1017-w8a8                                     
 
 ## 3. 解包 rootfs（无 docker）
 
-> native 路径尚未在 v0.34.0rc1 上验收;生产使用 docker 运行时(见 offline-deployment.md)。
+> native 路径尚未在 v0.35.0rc1 上验收;生产使用 docker 运行时(见 offline-deployment.md)。
 
 ```bash
 bash scripts/setup_rootfs.sh --dry-run     # 先看层列表与大小
@@ -95,16 +100,16 @@ bash scripts/setup_rootfs.sh               # 下载 + 解包 + 修复执行位 +
 默认镜像：
 
 ```
-quay.nju.edu.cn/ascend/vllm-ascend:v0.34.0rc1-a3   (linux/arm64)
+quay.nju.edu.cn/ascend/vllm-ascend:v0.35.0rc1-a3   (linux/arm64)
 ```
 
 自定义：
 
 ```bash
-REGISTRY=quay.nju.edu.cn REPO=ascend/vllm-ascend TAG=v0.34.0rc1-a3 \
+REGISTRY=quay.nju.edu.cn REPO=ascend/vllm-ascend TAG=v0.35.0rc1-a3 \
   bash scripts/setup_rootfs.sh
 # 或
-bash scripts/setup_rootfs.sh --rootfs /cache/dsv41-v034rc1-rootfs --keep-layers
+bash scripts/setup_rootfs.sh --rootfs /cache/dsv41-v035rc1-rootfs --keep-layers
 ```
 
 脚本行为：
@@ -119,10 +124,10 @@ bash scripts/setup_rootfs.sh --rootfs /cache/dsv41-v034rc1-rootfs --keep-layers
 预期结果：
 
 ```bash
-du -sh /cache/dsv41-v034rc1-rootfs
-cat /cache/dsv41-v034rc1-rootfs/.dsv41-image
-ls /cache/dsv41-v034rc1-rootfs/usr/local/Ascend/    # cann-9.3.0.P257 / driver / ...
-ls /cache/dsv41-v034rc1-rootfs/vllm-workspace/      # vllm / vllm-ascend
+du -sh /cache/dsv41-v035rc1-rootfs
+cat /cache/dsv41-v035rc1-rootfs/.dsv41-image
+ls /cache/dsv41-v035rc1-rootfs/usr/local/Ascend/    # cann-9.3.0.P253 / driver / ...
+ls /cache/dsv41-v035rc1-rootfs/vllm-workspace/      # vllm / vllm-ascend
 ```
 
 > **为什么不 `tar -x` 完事**：OCI 层用 whiteout 标记删除下层文件。忽略 whiteout
@@ -186,7 +191,7 @@ API key、磁盘与代理环境。失败项会给出对应修复入口；建议�
 | `--data-parallel-multi-port-external-lb` | on | external 模式：supervisor 8020 + rank 8022–8025 |
 | `--kv-events-config` | ZMQ, `tcp://*:5557` | publisher 按 DP rank 自动偏移到 5557–5560 |
 | `--block-size` | 128 | V4.1 混合注意力要求；16 会导致输出乱码 |
-| `--quantization` | ascend | W8A8_DYNAMIC |
+| `--quantization` | ascend | W4A8 路由专家 |
 | `--tokenizer-mode` | deepseek_v41 | V4.1 tokenizer |
 | `--reasoning-parser` / `--tool-call-parser` | deepseek_v41 | 输出 `reasoning_content` |
 | `--speculative-config` | `dspark`, K=5, `enforce_eager=false` | draft 模型入图 |
@@ -194,7 +199,7 @@ API key、磁盘与代理环境。失败项会给出对应修复入口；建议�
 | `--engram-config` | `cpu_offload`, `dp_shared_memory` | 24 heads 不能整除 16 die |
 | `--additional-config` | CPU binding / 共享专家多流 / 关 npugraph_ex | 见下 |
 | `--prefix-cache-retention-interval` | 4096（`DSV41_PREFIX_CACHE_RETENTION_INTERVAL`） | 滑窗检查点保留间隔 |
-| `--no-swa-bounded-replay` | on | 关闭上游默认开启的有界重放 |
+| `DSV41_SWA_BOUNDED_REPLAY` | 0 | 显式传 `--no-swa-bounded-replay`。设为 1 会启用重放，仅供整组重建后单独验收 |
 | `HCCL_OP_EXPANSION_MODE` | AIV | 集合通信展开从 HOST 下沉到 Vector Core |
 | `HCCL_BUFFSIZE` | 1024 | HCCL 缓冲（MB） |
 
@@ -226,13 +231,10 @@ tail -f logs/serve_*.log
 ```
 
 external 模式下会同时启动 `prefix_router.py`（8021）、DP supervisor（8020）和四个
-rank API（8022–8025）。就绪判定仍以 router 的 `/health` 为准；router 只有在所有
-rank 都健康时才返回 200（不需要 API key）：
+rank API（8022–8025）。先检查 supervisor 和所有 rank，执行 `make runtime-check`。排空后重新启动的 Docker 实例还须通过 `make resume`。`/health` 用于流量探测，上线前仍需完成验收。
 
 ```bash
 curl --noproxy '*' -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8021/health
-curl --noproxy '*' http://127.0.0.1:8021/router/stats \
-  -H "Authorization: Bearer $DSV41_API_KEY"
 ```
 
 只重启路由器（不动 vLLM）：
@@ -273,6 +275,8 @@ python3 scripts/bench_dual.py --concurrency 2,4,8,16,32
 ---
 
 ## 8. 生产托管（watchdog）
+
+本节的手动命令和 `dsv41-watchdog.service` 用于原生环境。Docker 生产使用 [dsv41-container.service](offline-deployment.md#82-systemd推荐开机自启)，只启用一个前台 watchdog。启动前按[切换方案](upgrade-v0.35.0rc1-plan.md#7-single-cutover-with-rollback)完成 `make runtime-check` 和全部验收。
 
 ```bash
 bash scripts/watchdog.sh start
@@ -336,7 +340,7 @@ sudo systemctl status dsv41-watchdog
 ## 10. 上线检查清单
 
 - [ ] `npu-smi info` 全部健康，启动前无残留 `VLLMWorker_DP`
-- [ ] 权重 142 个 shard 完整，`config.json` 可读
+- [ ] 权重 83 个 shard 完整，`config.json` 可读
 - [ ] `setup_rootfs.sh` 校验通过，`.dsv41-image` 记录正确 digest
 - [ ] `make verify` 确认两个组件的补丁记录与源码一致
 - [ ] `scripts/doctor.sh` 无失败项

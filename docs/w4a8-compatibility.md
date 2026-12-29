@@ -1,5 +1,7 @@
 # DeepSeek-V4.1-Flash-1017 W4A8 兼容性评估
 
+本文保留 1017 权重的历史调查。v0.35.0rc1-a3 生产保留 x0ken0 1214 W4A8，详见[升级方案](upgrade-v0.35.0rc1-plan.md)。
+
 2026-11-08 静态核对。**当前项目已有加载这份 W4A8 权重所需的量化路径，可以用现有 rc2 运行时做配置级验证。** 证据覆盖模型配置、量化描述、权重索引、抽样 safetensors 文件头和固定提交的源码。当前仓库的 A3 `DP2/TP8 + MRV2 + DSpark` 组合仍需实机验收。
 
 ## 权重与加载路径
@@ -21,5 +23,5 @@
 ## 验收范围
 
 1. 在空闲 A3 或维护窗口，把 `DSV41_MODEL` 指向完整的 W4A8 权重目录，保留 `--quantization ascend` 和 EP，先以 `DSV41_DP=4`、`DSV41_TP=4` 复用官方拓扑。如果 Docker 容器当前只挂载了外部 W8A8 目录，需用 W4A8 配置重建容器或准备有新挂载的容器。 [模型挂载](../scripts/container.sh#L205-L218) · [重建命令](../scripts/container.sh#L369-L377)
-2. `DSV41_PROBE=1` 只导入运行时并检查设备数。实际启动后验证量化加载、图捕获、`/health` 和 `/v1/chat/completions`，再覆盖 DSpark、长上下文和并发负载。若部署 Docker 示例默认启用的 Memcache，项目会拒绝 `--swa-bounded-replay`，应分别验收官方 SWA 配置和项目的 Memcache 配置。 [环境探测](../scripts/serve.sh#L271-L282) · [Memcache 默认值](../config/dsv41.docker.env.example#L76-L84) · [参数冲突检查](../scripts/serve.sh#L340-L354) · [接口验证](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html#56-service-verification)
+2. `DSV41_PROBE=1` 只导入运行时并检查设备数。实际启动后验证量化加载、图捕获、`/health` 和 `/v1/chat/completions`，再覆盖 DSpark、长上下文和并发负载。当前分支允许通过 `DSV41_SWA_BOUNDED_REPLAY` 显式启用，默认关闭。切换须按升级方案重建整个池并重新验收。
 3. 将原有 `DP2/TP8` 作为单独的验收项。量化配方的 QuaRot 段使用 `online: false`，其中的 `max_tp_size: 4` 只约束启用在线旋转的部署。固定提交的 W4A8 MoE 路径会调用 `grouped_matmul_swiglu_quant_v2`。上游曾报告较早的专用 A3 镜像在 W4A8 `TP8 + EP` 的长输入与并发混合负载下出现该算子的设备错误，实际 rc2 镜像与配置需要单独验证。 [W4A8 量化配方](https://www.modelscope.cn/api/v1/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8/repo?Revision=master&FilePath=DeepSeek-V4.1-Flash_best_practice.yaml) · [QuaRot 参数](https://mindstudio-docs-master.readthedocs.io/zh-cn/latest/msmodelslim/docs/en/user_guide/quantization_algorithms/outlier_suppression_algorithms/quarot/#yaml-configuration-fields) · [固定提交的算子调用](https://github.com/vllm-project/vllm-ascend/blob/8fde6d4e3/vllm_ascend/quantization/methods/w4a8/w4a8.py#L599-L609) · [上游问题 #19722](https://github.com/vllm-project/vllm-ascend/issues/19722)

@@ -1,18 +1,20 @@
 # 补丁
 
-`v0.34.0rc1-a3` 镜像内有两套补丁基线:vllm-ascend `v0.34.0rc1`(`f76408ca5`)和
-vLLM `v0.34.0`(`62d4bc3`)。补丁只改 Python,镜像里预编译的 `.so` 照常使用。
+`v0.35.0rc1-a3` 镜像内有两套补丁基线:vllm-ascend `v0.35.0rc1`(`4ec488863`)和
+vLLM `v0.35.0`(`4cc0dd4`)。补丁只改 Python,镜像里预编译的 `.so` 照常使用。
 
 ```text
-scripts/patches/vllm-ascend-v0.34.0rc1/
+scripts/patches/vllm-ascend-v0.35.0rc1/
 ├── 0001-kvpool-lookup-error.patch
 ├── 0002-kvpool-lookup-metrics.patch
 ├── series.conf
 └── README.md
 
-scripts/patches/vllm-62d4bc3/
+scripts/patches/vllm-4cc0dd4/
 ├── 0001-deepseek-v41-encoding-safety.patch
 ├── 0002-deepseek-v41-effort-budgets.patch
+├── 0003-expert-map-cpu.patch
+├── 0004-dspark-runtime-evidence.patch
 └── series.conf
 ```
 
@@ -24,7 +26,7 @@ scripts/patches/vllm-62d4bc3/
 调度器调用处没有捕获。补丁让错误应答和解码失败都返回零命中,并补发送超时,
 把关闭时对服务线程的 `join` 限制在 5 秒内。接收超时、失败后重建客户端和服务端轮询上游已有。
 
-`serve.sh` 在启用 KV offload 时先执行 `apply_patches.sh verify`,校验不过拒绝启动。
+`serve.sh` 每次 Docker 启动都执行 `apply_patches.sh verify`,校验不过拒绝启动。
 
 ### 0002 · 查询指标(vllm-ascend,可选)
 
@@ -32,22 +34,30 @@ scripts/patches/vllm-62d4bc3/
 
 ### vLLM 0001 · DeepSeek V4.1 prompt 编码安全
 
-- 正文、reasoning、content blocks、工具结果、工具参数键值里的控制 token 转义后进入 prompt;
+- 保留原生 tokenizer 的普通文本编码，删除旧的零宽字符转义。
 - 只带 tools、没有正文的 `developer` 消息可以渲染;
 - 编码不再改写调用方传入的 `context`。
 
 ### vLLM 0002 · `reasoning_effort` 数值
 
-| 取值 | 本部署(与升级前一致) | 上游 v0.34.0 与厂商参考 |
+| 取值 | 本部署(与升级前一致) | 上游 v0.35.0 与厂商参考 |
 |---|---:|---:|
 | `low` | 25 | 50 |
 | `high`(默认) | 50 | 75 |
 | `xhigh` | 75 | 75 |
 | `max` | 100 | 100 |
 
-要改用上游数值:从 `scripts/patches/vllm-62d4bc3/series.conf` 删掉这一行,然后
+要改用上游数值:从 `scripts/patches/vllm-4cc0dd4/series.conf` 删掉这一行,然后
 `bash scripts/container.sh recreate` 并重启服务。不带 `reasoning_effort` 的请求思考预算会从
 50 变为 75。
+
+### vLLM 0003 · 专家映射日志
+
+仅启动时将映射复制到 CPU 列表，按原顺序记录非空项。
+
+### vLLM 0004 · DSpark 实际执行记录
+
+Ascend DSpark 调用的 DFlash 基类首次完成真实 FULL 草稿图调度后，每个 worker 打印一次 `DSV41_DRAFT_FULL`，排除 dummy 和 profile。`make runtime-check` 检查本次启动的 DP/TP 坐标、异步调度、混合 KV、SWA 与 K。该记录仅证明首次命中，仍需观察后续是否回退。
 
 ## 2. 随 rc2 退役的补丁
 
@@ -81,9 +91,8 @@ bash scripts/apply_patches.sh revert --force
 容器内的离线用例不需要 NPU(查询 RPC、指标、编码器);`ServingTest` 需要服务已启动。
 
 ```bash
-DSV41_CONTAINER_SOURCE_ENV=1 bash scripts/container.sh exec -- \
-  env PYTHONPATH=/vllm-workspace/vllm-ascend:/vllm-workspace/vllm \
-  python3 -m unittest discover -s tests/ut -v
+make image-test
+make serving-test  # 服务启动后
 ```
 
 `ServingTest` 读取 `DSV41_BASE_URL`、`DSV41_SERVED_NAME` 和 `DSV41_API_KEY`。
@@ -92,5 +101,5 @@ DSV41_CONTAINER_SOURCE_ENV=1 bash scripts/container.sh exec -- \
 
 1. 用新镜像跑 `apply_patches.sh check`,看哪些补丁不再适用;
 2. 对照上游源码确认问题是否已修复,已修复的删除并记到 §2;
-3. 更新 `container.sh` 里的 `DSV41_EXPECT_VLLM_ASCEND_COMMIT`;
+3. 更新 `common.sh` 的镜像 ID 和 `patch_install.py` 两个完整 SHA;
 4. 改动性能相关代码后用 `bench_8k.py` 对比**每步时延**,不要只看吞吐。

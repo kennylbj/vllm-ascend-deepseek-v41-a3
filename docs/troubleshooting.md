@@ -1,5 +1,11 @@
 # 故障排查
 
+## v0.35.0rc1 切换故障
+
+- 出现 `absent or stale checkpoint pin` 时核对原始目录和分片，在停流前执行 `make checkpoint`。如 SHA 不符，保留原服务并调查，切勿混用两套权重。
+- `pool-health` 失败时先停流，检查 `docker logs dsv41-v035rc1-mmc-provider` 和 `docker logs dsv41-v035rc1-mmc-meta`，确认 DRAM、HCCS、LingQu、驱动与大页。不可跳过 A3 零容量校验。
+- 镜像或挂载不符时确认运行目录和版本化容器名。旧容器保留作回滚，使用旧目录管理。出现 HCCL、dispatch 或缓存读取故障时按[回滚流程](upgrade-v0.35.0rc1-plan.md)恢复。
+
 先跑这四条，能定位大部分问题：
 
 ```bash
@@ -24,7 +30,7 @@ tail -n 200 logs/serve_*.log
 | `Address already in use` | 旧 ApiServer/EngineCore 残留 | `bash scripts/kill_vllm.sh` |
 | `No module named vllm_ascend` | `PYTHONPATH` 顺序/路径错误 | 用 `serve.sh`；确认 rootfs 解包完整 |
 | 启动极慢或卡在权重加载 | NFS 抖动、页缓存不足、CPU 绑核冲突 | 本地盘 + 足够内存；确认 `free -g` |
-| `ASCEND_HOME_PATH` 相关错误 | 指向了 `ascend-toolkit/latest` 符号链接 | 指向具体版本目录 `cann-9.3.0.P257`（`serve.sh` 已这样做） |
+| `ASCEND_HOME_PATH` 相关错误 | 指向了 `ascend-toolkit/latest` 符号链接 | 指向具体版本目录 `cann-9.3.0.P253`（`serve.sh` 已这样做） |
 
 ---
 
@@ -33,7 +39,7 @@ tail -n 200 logs/serve_*.log
 | 症状 | 原因 | 修复 |
 |---|---|---|
 | `/health` 长期非 200，但进程存活 | 引擎仍在初始化/捕获图 | 等待；首次约 6 分钟。超过 180 s 由 watchdog 宽限 |
-| 请求 401 | 服务启用了 `--api-key`，客户端未带 Bearer | 加 `Authorization: Bearer $DSV41_API_KEY` |
+| 请求 401 | 服务通过 `VLLM_API_KEY` 启用鉴权，客户端未带 Bearer | 加 `Authorization: Bearer $DSV41_API_KEY` |
 | 请求 404 `model not found` | `model` 字段与 `--served-model-name` 不一致 | 必须完全一致：`dsv41` |
 | 输出乱码 | `--block-size` 不是 128 | 恢复 `DSV41_BLOCK_SIZE=128` |
 | 推理明显变慢，日志无报错 | 图桶缺失 / draft 回退 eager | 检查图桶含 6N |
@@ -108,7 +114,7 @@ grep -E ':15B[5-8]' /proc/net/tcp   # 5557–5560
 | `DSV41_PID_DIR 不能是 /tmp` | docker 运行时要把 pid 目录挂进容器 | `DSV41_PID_DIR=/run/dsv41` |
 | `容器 dsv41 未运行` | 容器被停止/删除 | `bash scripts/container.sh up` |
 | 改了挂载/参数没生效 | 容器是创建时固化的 | `bash scripts/container.sh recreate`（补丁会自动重新应用） |
-| `DSV41_PROBE=1 bash scripts/serve.sh` 报 `ImportError` / `libXXX.so` | 驱动库未挂载或环境缺失 | 看报错库名；`container.sh shell` 里 `ldd`；必要时 `DSV41_CONTAINER_SOURCE_ENV=1` |
+| `DSV41_PROBE=1 bash scripts/serve.sh` 报 `ImportError` / `libXXX.so` | 驱动库未挂载或环境缺失 | 看报错库名；`container.sh shell` 里 `ldd`；核对 `scripts/image_env.sh` 加载的 P253 和 ATB 路径 |
 | `Free memory on device … less than desired GPU memory utilization` | 同机其它进程占用了这些 die 的 HBM | 停掉占用者，或调低 `DSV41_GPU_MEM_UTIL` |
 | `serve.sh run` 里 Ctrl-C 没停掉服务 | docker exec 不转发信号（非 TTY 时） | 在交互终端运行（自动 `-it`），或另开终端 `STOP=1 bash scripts/serve.sh` |
 | 重启宿主后服务没起来 | 未启用 systemd 单元 | `systemctl enable --now dsv41-container` |

@@ -18,9 +18,13 @@ from pathlib import Path, PurePosixPath
 
 PATCHES = Path(__file__).resolve().parent / "patches"
 ASCEND = "vllm-ascend"
-ASCEND_SERIES = PATCHES / "vllm-ascend-v0.34.0rc1"
-VLLM_SERIES = PATCHES / "vllm-62d4bc3"
+ASCEND_SERIES = PATCHES / "vllm-ascend-v0.35.0rc1"
+VLLM_SERIES = PATCHES / "vllm-4cc0dd4"
 ASCEND_MARK = "vllm_ascend/__init__.py"
+BASELINES = {
+    ASCEND: "4ec488863837a0b4562a6217c302c3fa96652d9f",
+    "vllm": "4cc0dd4cb95e7cbe783e2532778520cfda95b914",
+}
 MARKER_DIR = ".patches-applied.d"
 
 
@@ -65,6 +69,11 @@ def file_state(root, paths):
         else:
             state[name] = None
     return state
+
+
+def remove_if_present(path):
+    if path.exists():
+        path.unlink()
 
 
 def atomic_write(path, data, mode=0o644):
@@ -323,6 +332,10 @@ def main():
             for component in components:
                 label = component.name
                 component.load()
+                if args.rootfs.resolve() == Path("/") and (
+                    args.src or args.patch_dir or component.head != BASELINES.get(component.name)
+                ):
+                    raise PatchError("production patch source or commit mismatch")
                 if args.action == "verify":
                     component.read_series()
                     if component.record is None:
@@ -336,12 +349,26 @@ def main():
                     else:
                         print("[{}] {}: {}".format(args.action, label, component.preflight(scratch)))
             if args.action == "apply":
-                for component, _ in work:
-                    label = component.name
-                    component.install()
-                for component, _ in work:
-                    label = component.name
-                    component.save()
+                # Restore the precise pre-transaction prefix (including partial
+                # installs) on a write failure in either tree.
+                with ExitStack() as rollback:
+                    for component, _ in work:
+                        label = component.name
+                        if component.record is None:
+                            for name, state in component.before.items():
+                                path = source_path(component.root, name)
+                                if state is None:
+                                    rollback.callback(remove_if_present, path)
+                                else:
+                                    rollback.callback(atomic_write, path, path.read_bytes(),
+                                                      stat.S_IMODE(path.stat().st_mode))
+                        component.install()
+                    for component, _ in work:
+                        label = component.name
+                        if not component.manifest.exists():
+                            rollback.callback(remove_if_present, component.manifest)
+                        component.save()
+                    rollback.pop_all()
             if args.action == "revert":
                 for component, scratch in work:
                     label = component.name

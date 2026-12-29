@@ -1,0 +1,25 @@
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -677,6 +677,21 @@
+         if is_full_cudagraph:
+             assert self.query_cudagraph_manager is not None
+             self.query_cudagraph_manager.run_fullgraph(batch_desc)
++            if (not dummy_run and not is_profile and not getattr(self, "_dsv41_reported", False)
++                    and self.speculative_config.use_dspark()):
++                from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
++
++                cfg = self.vllm_config
++                # Only a real FULL dispatch counts. Emit once per process.
++                print(
++                    f"DSV41_DRAFT_FULL dp={self.dp_rank} tp={get_tensor_model_parallel_rank()} "
++                    f"async={cfg.scheduler_config.async_scheduling} "
++                    f"hma={not cfg.scheduler_config.disable_hybrid_kv_cache_manager} "
++                    f"swa={cfg.cache_config.swa_bounded_replay} "
++                    f"k={self.speculative_config.num_speculative_tokens}",
++                    flush=True,
++                )
++                self._dsv41_reported = True
+         else:
+             draft_slot_mappings_by_layer = build_slot_mappings_by_layer(
+                 self.block_tables.slot_mappings[:, :num_tokens_padded],

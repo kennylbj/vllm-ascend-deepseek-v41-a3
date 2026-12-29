@@ -1,5 +1,15 @@
 # 性能与调优
 
+## v0.35.0rc1 测量边界
+
+当前生产目标为 x0ken0 1214 W4A8、DP4/TP4。尚无新版本 A3 吞吐数据。[A2 文章](https://mp.weixin.qq.com/s/Y2Yy3NM16FfT-Edqi_SI1w)的同配置对照支持保留 K5 草稿图。关闭 SWA 重放后其冷 32K TTFT 从 2.78 s 增至 3.90 s，热 32K 均为 1.27 s。A3 共用外部池的跨 rank 命中、正确性和冷启动收益待单独验证，生产默认关闭。详见[升级方案](upgrade-v0.35.0rc1-plan.md#5-benchmark-interpretation-and-chosen-profile)。
+
+空闲时分别使用 `make bench`、`make bench8` 和 `make bench4`。最后一项默认轮流发送四类前缀，实际落点以每个 rank 的请求增量为准。单前缀对照可运行 `bash scripts/container.sh exec -- python3 scripts/bench_dual.py --prefixes 1 --dp 4`。使用配置中的服务别名与鉴权。TTFT 从首个非空文本计算，SSE 错误、缺失 usage 或结束标记会使测量失败。
+
+三种压测均要求完整的 engine 标签、成功请求数增量与实际完成数一致、连续三次采样稳定。重置、其他流量或超时中止本轮。按 rank 输出接受率和每步 token 数（含一个目标 token）。按实际起草量汇总，8K 无草稿时停止。按相同长度、并发和缓存状态比对。
+
+## 以下为旧版 DP2 历史数据
+
 所有数据来自单机 8×Ascend 910C（A3，16 die），配置：
 DP2/TP8、Model Runner V2、DSpark K=5、FULL_DECODE_ONLY、1M 上下文上限、
 `--max-num-batched-tokens 16384`、6 个优化 gate、
@@ -60,7 +70,7 @@ python3 scripts/bench_2k.py --concurrency 1,2,4,8,16,32 --max-tokens 256 --repea
 | 32 | 2253.4 | 81.3 | 401 |
 
 ```bash
-python3 scripts/bench_dual.py --concurrency 2,4,8,16,32 --max-tokens 256 --repeats 3
+python3 scripts/bench_dual.py --prefixes 2 --dp 2 --concurrency 2,4,8,16,32 --max-tokens 256 --repeats 3
 ```
 
 观察：
@@ -106,7 +116,7 @@ python3 scripts/bench_8k.py --concurrency 1,4,8,16
 ### 2.2 双前缀 8K→1024（wall-clock 实测）
 
 ```bash
-python3 scripts/bench_dual.py --prompt-repeat 11 --max-tokens 1024 \
+python3 scripts/bench_dual.py --prefixes 2 --dp 2 --prompt-repeat 11 --max-tokens 1024 \
   --concurrency 2,4,8,16 --repeats 3
 ```
 

@@ -9,13 +9,14 @@
 #   * Process gone → restart immediately.
 #   * Server dies during startup (missing model/rootfs, port conflict) →
 #     fail fast instead of waiting the full STARTUP_TIMEOUT.
-#   * Restart failing → cool down FAILURE_COOLDOWN seconds and retry forever.
+#   * Ordinary restart failure → cool down before retrying.
+#   * Pool recovery → two attempts per outage, then exit with ingress closed.
 #
 # Usage:
 #   bash scripts/watchdog.sh start     # background watchdog
 #   bash scripts/watchdog.sh stop      # stop watchdog only (server keeps running)
 #   bash scripts/watchdog.sh status
-#   bash scripts/watchdog.sh restart
+#   bash scripts/watchdog.sh drain-stop | resume  # after stopping the owner
 #   bash scripts/watchdog.sh run       # foreground (debug)
 # =============================================================================
 set -uo pipefail
@@ -23,6 +24,11 @@ set -uo pipefail
 SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=common.sh
 . "$SELF_DIR/common.sh"
+. "$SELF_DIR/kv_offload.sh"
+
+pool_healthy() {
+  [ "$DSV41_KV_OFFLOAD" = 0 ] || bash "$SELF_DIR/container.sh" pool-health
+}
 
 dsv41_unset_proxy
 
@@ -34,6 +40,8 @@ dsv41_unset_proxy
 : "${DSV41_STARTUP_POLL:=15}"
 : "${DSV41_STARTUP_FAIL_FAST:=120}"
 : "${DSV41_FAILURE_COOLDOWN:=120}"
+: "${DSV41_DRAIN_TIMEOUT:=120}"
+: "${DSV41_RECOVERY_STABLE_SECONDS:=600}"
 : "${DSV41_MAX_LOG_SIZE:=10485760}"
 : "${DSV41_MAX_LOG_KEEP:=5}"
 
@@ -60,8 +68,19 @@ rotate_log() {
   mv -f "$LOG_FILE" "${LOG_FILE}.1"
 }
 
+probe_ok() {
+  local status
+  status=$(curl -s --noproxy '*' --max-time "${2:-3}" -o /dev/null -w '%{http_code}' "$1") &&
+    [ "$status" = 200 ]
+}
+
+supervisor_ready() {
+  [ "$DSV41_LB_MODE" != external ] ||
+    probe_ok "http://127.0.0.1:$DSV41_DP_SUPERVISOR_PORT/health"
+}
+
 is_healthy() {
-  curl -sf --noproxy '*' --max-time "$DSV41_HEALTH_TIMEOUT" -o /dev/null "$HEALTH_URL" 2>/dev/null
+  pool_healthy && supervisor_ready && probe_ok "$HEALTH_URL" "$DSV41_HEALTH_TIMEOUT"
 }
 
 # ---- watchdog process discovery -------------------------------------------
@@ -104,11 +123,18 @@ start_service() {
       return 1
     fi
   fi
+  if [ "$DSV41_RUNTIME" = docker ] && [ "$DSV41_LB_MODE" = external ]; then
+    touch "$DSV41_DRAIN_FILE" || return 1
+  fi
   log "启动服务: bash $SERVE_SCRIPT (端口 $DSV41_PORT)"
-  nohup bash "$SERVE_SCRIPT" >> "$LOG_FILE" 2>&1 &
+  nohup bash "$SERVE_SCRIPT" 8>&- >> "$LOG_FILE" 2>&1 &
 
   local waited=0 pid no_process_since=0
   while [ "$waited" -lt "$DSV41_STARTUP_TIMEOUT" ]; do
+    if [ "$DSV41_RUNTIME" = docker ] && [ "$DSV41_LB_MODE" = external ] &&
+       [ -e "$DSV41_DRAIN_FILE" ] && ranks_ready; then
+      resume_service || return 1
+    fi
     if is_healthy; then
       pid=$(dsv41_find_serve_pid || true)
       log "服务已就绪 (pid=${pid:-unknown}, 等待 ${waited}s)"
@@ -154,8 +180,65 @@ stop_router() {
   rm -f "$DSV41_ROUTER_PID_FILE"
 }
 
+ranks_ready() {
+  local port
+  supervisor_ready || return 1
+  for ((port=DSV41_DP_BASE_PORT; port<DSV41_DP_BASE_PORT+DSV41_DP; port++)); do
+    probe_ok "http://127.0.0.1:$port/health" || return 1
+  done
+  probe_ok "http://127.0.0.1:$DSV41_PORT/router/ready"
+}
+
+resume_service() {
+  [ "$DSV41_RUNTIME" = docker ] && [ "$DSV41_LB_MODE" = external ] &&
+    [ -e "$DSV41_DRAIN_FILE" ] || return 1
+  ranks_ready && pool_healthy && bash "$SELF_DIR/run_check.sh" runtime-check &&
+    ranks_ready && probe_ok "http://127.0.0.1:$DSV41_PORT/router/drained" &&
+    pool_healthy || return 1
+  rm -f "$DSV41_DRAIN_FILE" || return 1
+  if ! is_healthy; then
+    touch "$DSV41_DRAIN_FILE" || stop_router
+    return 1
+  fi
+}
+
+invalidate_pool() {
+  # Publish the independent /run barrier before touching the results mount.
+  # On either write failure close the router even if the other marker worked.
+  local failed=0
+  if [ "$DSV41_LB_MODE" = external ]; then
+    touch "$DSV41_DRAIN_FILE" || failed=1
+  fi
+  rm -f "$DSV41_RESULTS/kv/$DSV41_CONTAINER/ready" || failed=1
+  if [ "$failed" = 1 ]; then
+    log "Pool invalidation failed, closing ingress and stopping recovery"
+    if [ "$DSV41_LB_MODE" = external ]; then stop_router; else stop_service; fi
+    return 1
+  fi
+}
+
+drain_router() {
+  [ "$DSV41_LB_MODE" = external ] || return 0
+  if ! touch "$DSV41_DRAIN_FILE"; then
+    log "Cannot publish drain marker, closing router immediately"
+    stop_router
+    return 1
+  fi
+  dsv41_find_router_pid >/dev/null || return 0
+  local deadline=$((SECONDS + DSV41_DRAIN_TIMEOUT))
+  while (( SECONDS < deadline )); do
+    probe_ok "http://127.0.0.1:$DSV41_PORT/router/drained" 2 && return 0
+    sleep 1
+  done
+  log "Router drain deadline reached, stopping remaining requests"
+}
+
 stop_service() {
   local pid
+  if [ "$DSV41_RUNTIME" = docker ]; then
+    drain_router || return 1
+    stop_router
+  fi
   pid=$(dsv41_find_serve_pid || true)
   if [ -n "$pid" ]; then
     log "停止服务 pid=$pid"
@@ -166,22 +249,54 @@ stop_service() {
       sleep 2
     done
   fi
-  stop_router
+  if [ "$DSV41_RUNTIME" != docker ]; then stop_router; fi
   dsv41_cleanup_residual
 }
 
 restart_service() {
-  stop_service
+  stop_service || return 1
   start_service
 }
 
 # ---- main loop -------------------------------------------------------------
 run_loop() {
   log "watchdog 启动 (port=$DSV41_PORT, health=$HEALTH_URL, interval=${DSV41_CHECK_INTERVAL}s, grace=${DSV41_GRACE_PERIOD}s)"
-  local unhealthy_since=0 ever_healthy=0
+  local unhealthy_since=0 ever_healthy=0 pool_attempts=0 recovering=0 healthy_since=-1
   while true; do
     rotate_log
+    if [ "$recovering" = 1 ] || { ! pool_healthy && ! (sleep 3 && pool_healthy); }; then
+      log "Standalone Memcache unavailable. Draining before pool recovery."
+      healthy_since=-1
+      recovering=1
+      invalidate_pool || return 1
+      stop_service || return 1
+      bash "$SELF_DIR/container.sh" down || return 1
+      if [ "$pool_attempts" -ge 2 ]; then
+        log "Pool recovery exhausted. Keep ingress closed and roll back."
+        return 1
+      fi
+      pool_attempts=$((pool_attempts + 1))
+      if start_service; then
+        log "Standalone pool and workers recovered"
+        recovering=0
+        unhealthy_since=0
+      else
+        sleep "$DSV41_FAILURE_COOLDOWN"
+      fi
+      continue
+    fi
     if is_healthy; then
+      # A new supervisor may be attaching to workers started with old settings.
+      if [ "$ever_healthy" = 0 ] && [ "$DSV41_RUNTIME" = docker ] &&
+         ! bash "$SELF_DIR/run_check.sh" runtime-check; then
+        log "Existing engine failed the launch check, keeping traffic closed"
+        if [ "$DSV41_LB_MODE" = external ]; then drain_router; else stop_service; fi
+        return 1
+      fi
+      if (( healthy_since < 0 )); then healthy_since=$SECONDS; fi
+      if (( SECONDS - healthy_since >= DSV41_RECOVERY_STABLE_SECONDS )); then
+        pool_attempts=0
+      fi
       [ "$unhealthy_since" -ne 0 ] && log "服务恢复健康"
       unhealthy_since=0
       ever_healthy=1
@@ -189,6 +304,7 @@ run_loop() {
       continue
     fi
 
+    healthy_since=-1
     local pid
     pid=$(dsv41_find_serve_pid || true)
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -273,6 +389,10 @@ cmd_status() {
 }
 
 cmd_restart() {
+  if [ "$DSV41_RUNTIME" = docker ]; then
+    log "Docker restart requires stopping the owner, make drain-stop and a verified relaunch. See docs/offline-deployment.md."
+    return 1
+  fi
   cmd_stop
   sleep 1
   cmd_start
@@ -285,11 +405,26 @@ cmd_restart() {
   echo "⚠ 服务尚未就绪，watchdog 会自动继续等待/重启（查看 $LOG_FILE）"
 }
 
+# Sourcing supports isolated failure-path tests without spawning real services.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 case "${1:-status}" in
-  start)   cmd_start ;;
+  start)   dsv41_require_profile && cmd_start ;;
   stop)    cmd_stop ;;
   status)  cmd_status ;;
   restart) cmd_restart ;;
-  run)     run_loop ;;
-  *) echo "用法: $0 {start|stop|status|restart|run}"; exit 1 ;;
+  run|drain-stop|resume)
+    if [[ ! "$DSV41_DRAIN_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ||
+          ! "$DSV41_RECOVERY_STABLE_SECONDS" =~ ^[1-9][0-9]{0,5}$ ]]; then
+      log "Drain and recovery intervals must be positive seconds (up to six digits)"
+      exit 1
+    fi
+    exec 8>"$DSV41_WATCHDOG_PID_FILE.lock" || exit 1
+    flock -n 8 || { log "Watchdog already running"; exit 1; }
+    if [ "$1" = drain-stop ]; then stop_service; exit $?; fi
+    dsv41_require_profile || exit 1
+    if [ "$1" = resume ]; then resume_service; exit $?; fi
+    echo "$$" > "$DSV41_WATCHDOG_PID_FILE" || exit 1
+    trap 'rm -f "$DSV41_WATCHDOG_PID_FILE"' EXIT
+    run_loop ;;
+  *) echo "用法: $0 {start|stop|status|restart|run|drain-stop|resume}"; exit 1 ;;
 esac

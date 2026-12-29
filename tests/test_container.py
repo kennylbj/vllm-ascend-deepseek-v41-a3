@@ -145,14 +145,7 @@ class ContainerExecTest(unittest.TestCase):
     def test_exec_forwards_names_not_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake = pathlib.Path(tmp, "docker")
-            fake.write_text(
-                "#!/usr/bin/env bash\n"
-                "case \"$1\" in\n"
-                "  info) exit 0 ;;\n"
-                "  inspect) echo running ;;\n"
-                "  exec) shift; printf '%s\\n' \"$@\" ;;\n"
-                "esac\n"
-            )
+            fake.write_text((ROOT / "tests/fake_docker.sh").read_text())
             fake.chmod(0o755)
             env = clean_env(
                 DSV41_RUNTIME="docker",
@@ -165,6 +158,13 @@ class ContainerExecTest(unittest.TestCase):
                 ROUTER_RESTART="1",
                 ASCEND_HOME_PATH="/host/ascend",
             )
+            env.update(MOCK_DIR=tmp, MOCK_EXEC="1")
+            fields = run(["bash", CONTAINER_SH, "print-args"], dict(env,
+                         DSV41_STATE_DIR=tmp, DSV41_PID_DIR=tmp, DSV41_RESULTS=tmp,
+                         DSV41_LOG_DIR=tmp), cwd=ROOT)
+            self.assertEqual(fields.returncode, 0, fields.stderr)
+            pathlib.Path(tmp, "dsv41-test").write_text(fields.stdout)
+            env.update(DSV41_STATE_DIR=tmp, DSV41_PID_DIR=tmp, DSV41_RESULTS=tmp, DSV41_LOG_DIR=tmp)
             proc = run(["bash", CONTAINER_SH, "exec", "--", "bash", "/x/serve.sh", "run"], env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             out = proc.stdout.splitlines()

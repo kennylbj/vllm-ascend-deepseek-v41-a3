@@ -384,26 +384,15 @@ class TokenizePayloadTest(unittest.TestCase):
         self.assertNotIn("temperature", payload)
 
     def test_reasoning_effort_reaches_the_chat_template(self) -> None:
-        """Regression: /tokenize has no reasoning_effort field, so every request
-        was tokenized at the default effort, which differs in the first block."""
         router = make_router()
-        body = {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low"}
-        low = router._tokenize_payload(body)
-        self.assertEqual(low["chat_template_kwargs"],
-                         {"reasoning_effort": "low", "enable_thinking": True})
-        self.assertNotIn("reasoning_effort", low)
-        off = router._tokenize_payload(dict(body, reasoning_effort="none"))
-        self.assertEqual(off["chat_template_kwargs"],
-                         {"reasoning_effort": "none", "enable_thinking": False})
-        self.assertNotEqual(router._body_key(low), router._body_key(off))   # separate cache entries
-
-    def test_reasoning_effort_precedence_matches_vllm(self) -> None:
-        kwargs = {"reasoning_effort": 10, "enable_thinking": False, "other": 1}
-        body = {"messages": [], "reasoning_effort": "max", "chat_template_kwargs": kwargs}
-        payload = make_router()._tokenize_payload(body)
-        self.assertEqual(payload["chat_template_kwargs"],
-                         {"reasoning_effort": "max", "enable_thinking": False, "other": 1})
-        self.assertEqual(kwargs["reasoning_effort"], 10)          # request body untouched
+        body = {"messages": [], "reasoning_effort": "low",
+                "response_format": {"type": "json_object"}, "documents": [{"a": "b"}],
+                "chat_template_kwargs": {"reasoning_effort": 10, "enable_thinking": False}}
+        self.assertEqual(router._tokenize_payload(body), body)
+        self.assertNotEqual(router._body_key({"a": 1, "b": 2}), router._body_key({"b": 2, "a": 1}))
+        self.assertIsNone(router._tokenize_payload(dict(body, cache_salt="private")))
+        self.assertIsNone(router._tokenize_payload({"messages": [
+            {"role": "user", "content": [{"type": "image_url"}]}]}))
 
     def test_without_request_level_effort_template_kwargs_pass_through(self) -> None:
         router = make_router()
@@ -432,6 +421,8 @@ class BlockStored(msgspec.Struct, omit_defaults=True, gc=False, tag=True):
     medium: object = None
     lora_name: object = None
     group_idx: object = None
+    extra_keys: object = None
+    locality: object = None
     kv_cache_spec_kind: object = None
     kv_cache_spec_sliding_window: object = None
 
@@ -470,7 +461,9 @@ class KvEventTest(unittest.TestCase):
         tokens = toks(1, 1)
         hashes = chain_hashes(tokens, self.BS)
         probe = prefix_router.prefix_digests(tokens)
-        self.feed(router, 0, [BlockStored(hashes, None, tokens, self.BS, medium="cpu")])
+        self.feed(router, 0, [BlockStored(hashes, None, tokens, self.BS, extra_keys=[("salt",)]),
+                              BlockStored(hashes, None, tokens, self.BS, locality="REMOTE"),
+                              BlockStored(hashes, None, tokens, self.BS, medium="cpu")])
         self.assertEqual(router.ranks[0].matched_blocks(probe), 0)
         self.feed(router, 0, [
             BlockStored(hashes, None, tokens, self.BS, medium="GPU", group_idx=0),
