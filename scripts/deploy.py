@@ -84,7 +84,7 @@ def initialize(old):
     if dest.exists() or (ROOT / "config/dsv41.env").exists():
         return
     base = old.env["STATE_DIR"] + "-perf"
-    updates = dict(CONTAINER=old.env["CONTAINER"] + "-perf", STATE_DIR=base, MODEL=old.env["MODEL"],
+    updates = dict(BOUNDED_MC2="1", CONTAINER=old.env["CONTAINER"] + "-perf", STATE_DIR=base, MODEL=old.env["MODEL"],
                    RESULTS=base + "/logs", LOG_DIR=base + "/logs", PID_DIR=old.env["PID_DIR"] + "-perf",
                    INSTANCE_ID=old.env["INSTANCE_ID"] + "-perf")
     files = [old.root / "config" / name for name in ("dsv41.env", "dsv41.local.env")]
@@ -232,6 +232,33 @@ dsv41_find_router_pid || :
         self.check_live()
 
 
+def verify_upgrade_args(previous, candidate):
+    """Allow only the exact two-key transition from master. Keep argv order."""
+    def unique(pairs):
+        require(len(dict(pairs)) == len(pairs), "duplicate additional config key")
+        return dict(pairs)
+
+    def decode(args):
+        require(args.count("--additional-config") == 1, "missing or duplicate additional config")
+        i = args.index("--additional-config")
+        return i, json.loads(args[i + 1], object_pairs_hook=unique)
+
+    before = previous.splitlines()
+    after = candidate.splitlines()
+    i, actual = decode(before)
+    j, updated = decode(after)
+    require(i == j and before[:i] == after[:i] and before[i+2:] == after[i+2:], "changed engine argv")
+    expected = dict(enable_cpu_binding=True, multistream_overlap_shared_expert=True,
+                    multistream_engram_overlap=False, enable_fused_mc2=0, enable_shared_expert_dp=False,
+                    enable_flashcomm1=False, weight_nz_mode=1,
+                    ascend_compilation_config=dict(enable_npugraph_ex=False, enable_static_kernel=False,
+                                                   enable_super_kernel=False))
+    # Python dict equality would also accept a boolean in place of integer mode 1.
+    require(json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True), "unexpected old MC2 profile")
+    expected.update(enable_fused_mc2=1, multistream_overlap_shared_expert=False)
+    require(json.dumps(updated, sort_keys=True) == json.dumps(expected, sort_keys=True), "unexpected new MC2 profile")
+
+
 def preflight(old, new):
     require(old.root != new.root and re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(new.root)), "use independent paths")
     for key in ("CONTAINER", "INSTANCE_ID", "STATE_DIR", "RESULTS", "PID_DIR", "LOG_DIR",
@@ -240,7 +267,9 @@ def preflight(old, new):
     for key in ("API_KEY", "PORT", "MODEL", "IMAGE", "RELEASE_ID"):
         require(old.env[key] == new.env[key], "changed " + key)
     argv = new.script("serve", "print-args", capture=True)
-    require(argv == old.script("serve", "print-args", capture=True), "changed engine argv")
+    require(old.env.get("BOUNDED_MC2", "0") == "0" and new.env.get("BOUNDED_MC2") == "1",
+            "expected standard to bounded MC2 transition")
+    verify_upgrade_args(old.script("serve", "print-args", capture=True), argv)
     args = argv.splitlines()
     for key, value in (("max-model-len", "425984"), ("max-num-batched-tokens", "4096"),
                        ("max-num-seqs", "32"), ("block-size", "128"), ("gpu-memory-utilization", "0.92"),
@@ -292,6 +321,7 @@ def prepare(old, new):
         "-v", str(new.pin) + ":/checkpoint.pin:ro", "--entrypoint", "bash", new.env["RELEASE_ID"], "-ec",
         """python3 /release/patch_install.py --rootfs / apply
 python3 /release/patch_install.py --rootfs / verify
+python3 /release/compatibility.py --mc2
 python3 /release/checkpoint.py "$1" /checkpoint.pin --draft""", "prepare", model)
     try:
         run("timeout", "30", "docker", "exec", old.name, "bash", str(old.root / "scripts/image_env.sh"),

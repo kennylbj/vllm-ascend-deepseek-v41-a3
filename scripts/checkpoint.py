@@ -26,6 +26,26 @@ def digest(path):
     return h.hexdigest()
 
 
+def verify_expert_layout(cfg, q, index):
+    require((cfg["hidden_size"], cfg["moe_intermediate_size"], cfg["num_hidden_layers"],
+             cfg["n_routed_experts"], cfg["dspark_n_routed_experts"], cfg["n_shared_experts"],
+             cfg["num_experts_per_tok"], cfg["dspark_num_experts_per_tok"]) ==
+            (5120, 2304, 40, 384, 128, 1, 6, 3)
+            and not any(cfg.get("expert_swiglu_limit_list") or ()), "unexpected 1214 MoE geometry")
+    for tree, layers, experts in (("layers", 40, 384), ("mtp", 3, 128)):
+        for layer in range(layers):
+            prefix = "{}.{}.ffn.".format(tree, layer)
+            for proj in ("w1", "w2", "w3"):
+                key = prefix + "shared_experts." + proj
+                require(q.get(key + ".weight") == "W8A8_DYNAMIC" and key + ".weight" in index
+                        and key + ".weight_scale" in index, "invalid shared projection " + key)
+                for expert in range(experts):
+                    key = prefix + "experts.{}.{}".format(expert, proj)
+                    require(q.get(key + ".weight") == q.get(key + ".scale_bias") == "W4A8_DYNAMIC"
+                            and key + ".weight" in index and key + ".scale_bias" in index
+                            and key + ".weight_scale" in index, "invalid routed projection " + key)
+
+
 def layout(root):
     config = json.loads((root / "config.json").read_text())
     cfg = config["text_config"]
@@ -34,25 +54,20 @@ def layout(root):
             and cfg["num_nextn_predict_layers"] == 3, "unexpected x0ken0 configuration")
     q = json.loads((root / "quant_model_description.json").read_text())
     index = json.loads((root / INDEX).read_text())["weight_map"]
+    verify_expert_layout(cfg, q, index)
     shards = defaultdict(set)
     for key, name in index.items():
         shards[name].add(key)
     require({name for name in shards if name.startswith("mtpq-")} ==
             {"mtpq-{:05}-of-00004.safetensors".format(i) for i in range(1, 5)},
             "expected all four quantized DSpark shards")
-    for tree, layers, experts in (("layers", 40, 384), ("mtp", 3, 128)):
+    for tree, layers in (("layers", 40), ("mtp", 3)):
         for layer in range(layers):
             prefix = "{}.{}.".format(tree, layer)
             for proj in ("wkv", "wq_a", "wq_b"):
                 key = prefix + "attn." + proj
                 require(q[key + ".weight"] == "W8A8_DYNAMIC" and key + ".weight_scale" in index,
                         "invalid attention " + key)
-            for expert in range(experts):
-                for proj in ("w1", "w2", "w3"):
-                    key = prefix + "ffn.experts.{}.{}".format(expert, proj)
-                    require(q[key + ".weight"] == "W4A8_DYNAMIC"
-                            and key + ".scale_bias" in index and key + ".weight_scale" in index,
-                            "invalid routed projection " + key)
     return shards
 
 

@@ -100,8 +100,19 @@ DSV41_STATE_DIR=/data/a3-v035rc1
             new = deploy.Service(self.new.root)
             self.assertEqual(old.env["API_KEY"], new.env["API_KEY"])
             self.assertNotEqual(old.pointer, new.pointer)
-            self.assertEqual(old.script("serve", "print-args", capture=True),
-                             new.script("serve", "print-args", capture=True))
+            before = old.script("serve", "print-args", capture=True)
+            after = new.script("serve", "print-args", capture=True)
+            deploy.verify_upgrade_args(before, after)
+            self.assertNotEqual(old.script("serve", "fingerprint", capture=True),
+                                new.script("serve", "fingerprint", capture=True))
+            for drift in (before, after.replace("425984", "150000"),
+                          after.replace('"enable_fused_mc2":1', '"enable_fused_mc2":true'),
+                          after.replace('"enable_cpu_binding":true', '"enable_cpu_binding":1'),
+                          after.replace('"enable_cpu_binding":true', '"enable_cpu_binding":true,"enable_cpu_binding":true'),
+                          after.replace('"enable_shared_expert_dp":false', '"enable_shared_expert_dp":true'),
+                          after + "\n--additional-config\n{}", after + "\n--extra"):
+                with self.assertRaises(RuntimeError):
+                    deploy.verify_upgrade_args(before, drift)
             system_run = deploy.run
             def run(*args, **kwargs):
                 if args[0] == "docker":

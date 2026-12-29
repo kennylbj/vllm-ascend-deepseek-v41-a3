@@ -7,6 +7,9 @@ vLLM `v0.35.0`(`4cc0dd4`)。补丁只改 Python,镜像里预编译的 `.so` 照�
 scripts/patches/vllm-ascend-v0.35.0rc1/
 ├── 0001-kvpool-lookup-error.patch
 ├── 0002-kvpool-lookup-metrics.patch
+├── 0003-dspark-shard-filter.patch
+├── 0004-dsa-config-scalars.patch
+├── 0005-bounded-mc2.patch
 ├── series.conf
 └── README.md
 
@@ -15,6 +18,7 @@ scripts/patches/vllm-4cc0dd4/
 ├── 0002-deepseek-v41-effort-budgets.patch
 ├── 0003-expert-map-cpu.patch
 ├── 0004-dspark-runtime-evidence.patch
+├── 0005-optional-torchcodec.patch
 └── series.conf
 ```
 
@@ -58,6 +62,16 @@ scripts/patches/vllm-4cc0dd4/
 ### vLLM 0004 · DSpark 实际执行记录
 
 Ascend DSpark 调用的 DFlash 基类首次完成真实 FULL 草稿图调度后，每个 worker 打印一次 `DSV41_DRAFT_FULL`，排除 dummy 和 profile。`make runtime-check` 检查本次启动的 DP/TP 坐标、异步调度、混合 KV、SWA 与 K。该记录仅证明首次命中，仍需观察后续是否回退。
+
+### vLLM 0005 · 可选视频依赖
+
+先检查 torchcodec 父包，缺失时跳过子模块探测。保留已有视频解码逻辑。
+
+### Ascend 0003–0005 · A3 启动和推理
+
+- 0003 仅在通过权重名称审计后，允许 DSpark 跳过整片主模型权重。混合分片保留，记录每个加载进程实际参数数目。
+- 0004 在 DSA builder 内缓存固定模型维度。
+- 0005 在[生产切换](production-perf.md)启用的 `DSV41_BOUNDED_MC2=1` 下校验 A3、TP4/DP4/EP16、K5、容量和 DP 同步。按跨 DP 最大 token 数为主模型和草稿选择相同通信方式，1–192 走镜像内置 W4A8 融合算子，更大的批次走 ALLTOALL。仅 KV 加载的空上下文不选融合。图捕获后汇总启动证据，保留 `DSV41_DRAFT_FULL` 的独立检查。禁用时沿用原选择器。
 
 ## 2. 随 rc2 退役的补丁
 

@@ -105,6 +105,13 @@ if __name__ == "__main__":
             (base / ("serve_" + run + ".log")).write_text(log)
             for pool in ("0", "1"):
                 env.update(DSV41_KV_OFFLOAD=pool, DSV41_ALLOW_REDUCED_PROFILE=str(1 - int(pool)))
+                if pool == "1" and not replay:
+                    env.update(DSV41_BOUNDED_MC2="1", DSV41_MAX_MODEL_LEN="425984")
+                    log += "".join(f"DSV41_MC2 dp={i} tp={j} limit=192 fused=24,8 alltoall=24 kv_bytes=30 graph_bytes=1\n"
+                                   for i in range(4) for j in range(4))
+                    log += "".join(f"(EngineCore_DP{i} pid=1) NPU KV cache size: 5,944,000 tokens\n"
+                                   for i in range(4))
+                    (base / ("serve_" + run + ".log")).write_text(log)
                 fingerprint = subprocess.check_output(["bash", "scripts/serve.sh", "fingerprint"],
                                                       text=True, env=env).strip()
                 (base / "fixture.run").write_text(run + " " + fingerprint + "\n")

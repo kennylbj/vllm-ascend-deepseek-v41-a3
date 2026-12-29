@@ -60,7 +60,7 @@ import sys
 import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Annotated, Any
 
 import aiohttp
 import msgspec
@@ -105,6 +105,20 @@ _METRIC_SAMPLE = re.compile(
     r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{((?:[^"{}]|"(?:\\.|[^"\\])*")*)\})?([ \t]+.*)$'
 )
 _METRIC_LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\.|[^"\\])*)"')
+
+
+class _TokenResult(msgspec.Struct):
+    tokens: list[Annotated[int, msgspec.Meta(ge=0, le=4294967295)]]
+
+
+_TOKEN_JSON = msgspec.json.Decoder(_TokenResult)
+
+
+async def _read_tokens(resp: aiohttp.ClientResponse) -> list[int]:
+    # Decode only our internal endpoint. Keep the client body and SSE untouched.
+    if resp.content_type == "application/json" and resp.charset in (None, "utf-8", "utf8"):
+        return _TOKEN_JSON.decode(await resp.read()).tokens
+    return msgspec.convert(await resp.json(), _TokenResult).tokens
 
 
 def block_digest(previous: bytes, tokens: list[int]) -> bytes:
@@ -771,13 +785,10 @@ class Router:
                         return None
                     if resp.status != 200:
                         continue
-                    data = await resp.json()
+                    tokens = await _read_tokens(resp)
             except Exception:  # noqa: BLE001
                 continue
-            tokens = data.get("tokens") if isinstance(data, dict) else None
-            if isinstance(tokens, list):
-                break
-            tokens = None
+            break
         if tokens is None:
             return None
         # Never cache huge prompts: a Python list of 1M ints costs ~36 MB and

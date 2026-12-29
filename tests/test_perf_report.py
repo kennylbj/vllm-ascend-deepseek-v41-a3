@@ -16,7 +16,9 @@ class ReportTest(unittest.TestCase):
         text = "".join(sample.format(t, i, 98 + t) for t in (0, 10, 20, 30)
                        for i in range(4) if not (t == 20 and i == 2))
         text += ("(EngineCore_DP2 pid=1) INFO 12-29 15:05:04 [connector.py:1] Total tokens 50128, "
-                 "kvpool hit tokens: 128, need to load: 0\nDirectly load AOT compilation from path xyz\n")
+                 "kvpool hit tokens: 128, need to load: 128\nDirectly load AOT compilation from path xyz\n"
+                 "(EngineCore_DP2 pid=1) NPU KV cache size: 425,984 tokens\n"
+                 "DSV41_MC2 dp=2 tp=1 limit=192 fused=24,8 alltoall=24 kv_bytes=42 graph_bytes=7\n")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "log.zip"
             with zipfile.ZipFile(path, "w") as archive:
@@ -26,3 +28,9 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(result["engine"], dict(windows=2, generation_tps=412, below_400=1,
                                                long_residual=1, long_residual_by_dp={"2": 1}))
         self.assertEqual(result["aot"], {"loaded": 1})
+        details = result["diagnostics"]
+        self.assertEqual(details["planned_load_tokens_by_dp"], {"2": 128})
+        self.assertIsNone(details["actual_load_tokens"])
+        self.assertEqual(details["bounded_mc2_workers"]["dp2tp1"]["graph_bytes"], 7)
+        self.assertEqual(details["kv_tokens_by_dp"], {"2": 425984})
+        self.assertEqual(details["by_dp"]["2"]["generation_tps"], 103)

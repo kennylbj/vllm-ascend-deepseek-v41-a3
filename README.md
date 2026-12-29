@@ -3,7 +3,7 @@
 单机 Atlas A3，Linux ARM64，16 个逻辑设备。生产使用本地 Docker 镜像 `v0.35.0rc1-a3` 和已重组的 x0ken0 1214 W4A8 权重。
 切换前请阅读[升级与回滚方案](docs/upgrade-v0.35.0rc1-plan.md)和[离线验证记录](docs/v035-offline-results.md)。尚未在 A3 上验收。
 
-已部署 v0.35.0rc1、425984 上下文的生产组请使用[单次切换与回退手册](docs/production-perf.md)。
+已部署 v0.35.0rc1、425984 上下文的生产组请使用[单次切换与回退手册](docs/production-perf.md)。仅此升级流程在独立目录启用小批次 Fused MC2。通用安装默认沿用标准 MC2。
 
 ## 特性
 

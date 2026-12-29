@@ -94,6 +94,8 @@ unset _dsv41_cfg _dsv41_env_backup
 #         image (scripts/container.sh). Works on older hosts such as Kylin V10
 #         (glibc 2.28) and needs no registry access.
 : "${DSV41_RUNTIME:=native}"
+: "${DSV41_BOUNDED_MC2:=0}"
+export DSV41_BOUNDED_MC2
 : "${DSV41_IMAGE:=quay.io/ascend/vllm-ascend:v0.35.0rc1-a3}"
 readonly DSV41_RELEASE_ID=sha256:154016730f23aa39fc0e3957ce84dec51dd81160620305e0ee17df3d277b6561
 : "${DSV41_CONTAINER:=dsv41-v035rc1}"

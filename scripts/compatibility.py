@@ -1,6 +1,30 @@
-"""Report non-fatal optional driver features from the actual service environment."""
+"""Verify required A3 files offline or report optional live driver features."""
 import ctypes
+from pathlib import Path
 import socket
+import subprocess
+import sys
+
+
+def check_mc2(root=Path("/vllm-workspace/vllm-ascend/vllm_ascend")):
+    # Inspect the installed vendor payload without loading driver-dependent ELFs.
+    vendor = root / "_cann_ops_custom/vendors/custom_transformer"
+    library = vendor / "op_api/lib/libcust_opapi.so"
+    kernel = vendor / "op_impl/ai_core/tbe/kernel"
+    name = "dispatch_ffn_combine_w4_a8"
+    binaries = kernel / "ascend910_93" / name
+    if not (kernel / "config/ascend910_93" / (name + ".json")).is_file() or not any(
+            p.stat().st_size and p.with_suffix(".json").is_file()
+            for p in binaries.glob("DispatchFFNCombineW4A8_*.o")):
+        raise RuntimeError("Missing A3 W4A8 fusion kernel or descriptor")
+    symbols = subprocess.check_output(["nm", "-D", "--defined-only", str(library)], timeout=30).split()
+    for symbol in (b"aclnnDispatchFFNCombineW4A8", b"aclnnDispatchFFNCombineW4A8GetWorkspaceSize"):
+        if symbol not in symbols:
+            raise RuntimeError("Missing custom operator " + symbol.decode())
+    extension, = root.glob("vllm_ascend_C.*.so")
+    if b"dispatch_ffn_combine(Tensor" not in extension.read_bytes():
+        raise RuntimeError("Missing torch dispatch_ffn_combine registration")
+    print("A3 W4A8 kernel, vendor symbols and torch registration verified")
 
 
 def report():
@@ -29,4 +53,7 @@ def report():
 
 
 if __name__ == "__main__":
-    report()
+    if sys.argv[1:] == ["--mc2"]:
+        check_mc2()
+    else:
+        report()

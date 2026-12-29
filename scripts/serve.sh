@@ -162,7 +162,19 @@ fi
 SPEC_JSON=$(printf '{"num_speculative_tokens":%s,"method":"dspark","enforce_eager":false}' "$DSV41_SPEC_TOKENS")
 COMP_JSON=$(printf '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[%s]}' "$DSV41_CUDAGRAPH_SIZES")
 LOADER_JSON=$(printf '{"enable_multithread_load":true,"num_threads":%s}' "$DSV41_LOADER_THREADS")
-ADDITIONAL_JSON='{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false,"enable_super_kernel":false},"multistream_overlap_shared_expert":true,"multistream_engram_overlap":false,"enable_fused_mc2":0,"enable_shared_expert_dp":false,"enable_flashcomm1":false,"weight_nz_mode":1}'
+case "$DSV41_BOUNDED_MC2" in
+  0) shared_overlap=true ;;
+  1)
+    [[ "$DSV41_RUNTIME/$DSV41_LB_MODE/$DSV41_KV_OFFLOAD/$DSV41_KV_POOL_GIB" == docker/external/1/256 &&
+       "$DSV41_DP/$DSV41_TP/$DSV41_ENABLE_EXPERT_PARALLEL/$DSV41_SPEC_TOKENS" == 4/4/1/5 &&
+       "$DSV41_MAX_MODEL_LEN/$DSV41_MAX_NUM_BATCHED_TOKENS/$DSV41_MAX_NUM_SEQS" == 425984/4096/32 &&
+       "$DSV41_BLOCK_SIZE/$DSV41_PREFIX_CACHE_RETENTION_INTERVAL/$DSV41_SWA_BOUNDED_REPLAY" == 128/4096/0 &&
+       "$DSV41_GPU_MEM_UTIL/$DSV41_KV_EVENTS/$DSV41_ENABLE_PREFIX_CACHING" == 0.92/1/1 ]] ||
+      dsv41_kv_error "Bounded MC2 requires the production A3 1214 profile"
+    shared_overlap=false ;;
+  *) dsv41_kv_error "Invalid DSV41_BOUNDED_MC2" ;;
+esac
+ADDITIONAL_JSON=$(printf '{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false,"enable_super_kernel":false},"multistream_overlap_shared_expert":%s,"multistream_engram_overlap":false,"enable_fused_mc2":%s,"enable_shared_expert_dp":false,"enable_flashcomm1":false,"weight_nz_mode":1}' "$shared_overlap" "$DSV41_BOUNDED_MC2")
 for knob in VLLM_ASCEND_ENABLE_FLASHCOMM1 VLLM_ASCEND_ENABLE_FUSED_MC2 VLLM_ASCEND_ENABLE_SHARED_EXPERT_DP VLLM_ASCEND_MULTISTREAM_ENGRAM_OVERLAP; do
   case "${!knob:-0}" in 0|false|False) ;; *) dsv41_kv_error "Conflicting $knob" ;; esac
 done
@@ -389,6 +401,9 @@ if [ "$DSV41_RUNTIME" = docker ]; then
   [ "$CANN" = /usr/local/Ascend/cann-9.3.0.P253 ] && [ "$PYTHON_HOME_DIR" = /usr/local/python3.12.13 ] ||
     dsv41_kv_error "Unexpected CANN/Python path"
   "$PY" "$SELF_DIR/patch_install.py" --rootfs / verify || dsv41_kv_error "补丁校验失败"
+  if [ "$DSV41_BOUNDED_MC2" = 1 ]; then
+    "$PY" "$SELF_DIR/compatibility.py" --mc2
+  fi
   DSV41_VERIFIED_DRAFT=$("$PY" "$SELF_DIR/checkpoint.py" "$DSV41_MODEL" "$DSV41_RESULTS/x0ken0-1214.pin" --draft)
   export DSV41_VERIFIED_DRAFT
   "$PY" - <<'PY'

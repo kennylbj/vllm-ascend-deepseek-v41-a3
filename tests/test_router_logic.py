@@ -7,7 +7,9 @@ Run:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import pathlib
 import random
 import sys
@@ -53,6 +55,33 @@ def chain_hashes(tokens: list, block: int, tag: bytes = b"t") -> list:
 
 
 class DigestTest(unittest.TestCase):
+    def test_internal_json_tokens_match_legacy_and_keep_prefixes(self):
+        class Response:
+            content_type = "application/json"
+            charset = "utf-8"
+
+            async def read(self):
+                return self.body
+
+            async def json(self):
+                return json.loads(self.body)
+
+        resp = Response()
+        rng = random.Random(192)
+        for size in (0, 1, 127, 128, 129, 4096, 102400, 150000, 272289, 425984):
+            tokens = rng.choices(range(129280), k=size)
+            resp.body = json.dumps(dict(tokens=tokens, extra="工具调用"), ensure_ascii=False).encode()
+            actual = asyncio.run(prefix_router._read_tokens(resp))
+            self.assertEqual(actual, json.loads(resp.body)["tokens"])
+            self.assertEqual(prefix_router.prefix_digests(actual, 128), prefix_router.prefix_digests(tokens, 128))
+        for charset in (None, "iso-8859-1"):
+            resp.charset = charset
+            resp.body = b'{"tokens":[0,4294967295]}'
+            self.assertEqual(asyncio.run(prefix_router._read_tokens(resp)), [0, 4294967295])
+            for resp.body in (b'{', b'{}', b'{"tokens":[true]}', b'{"tokens":[-1]}', b'{"tokens":[4294967296]}'):
+                with self.assertRaises((ValueError, msgspec.DecodeError)):
+                    asyncio.run(prefix_router._read_tokens(resp))
+
     def test_block_boundaries(self) -> None:
         tokens = list(range(128 * 3))
         digests = prefix_router.prefix_digests(tokens, 128)

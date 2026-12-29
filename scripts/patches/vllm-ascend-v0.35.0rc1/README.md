@@ -17,6 +17,7 @@ Baselines: **vllm-ascend v0.35.0rc1** (`4ec488863`) and **vLLM v0.35.0**
 | `../vllm-4cc0dd4/0004-dspark-runtime-evidence.patch` | vLLM | Report the first real DSpark FULL graph dispatch per worker for `make runtime-check`. |
 | `0003-dspark-shard-filter.patch` | vllm-ascend | Gate whole-shard filtering on the verified 1214 mapping and log each loader's count. |
 | `0004-dsa-config-scalars.patch` | vllm-ascend | Cache immutable model dimensions per builder. |
+| `0005-bounded-mc2.patch` | vllm-ascend | Restrict A3 mode 1 to the validated production profile and synchronized batches of 1–192 tokens when DSV41_BOUNDED_MC2=1. Report worker paths after capture. |
 | `../vllm-4cc0dd4/0005-optional-torchcodec.patch` | vLLM | Check for the parent package before probing the optional decoder. |
 
 ## Retired with the v0.30.0rc2 series

@@ -11,6 +11,7 @@ from statistics import mean
 import zipfile
 
 from analyze_serve_log import parse_log, _secs, _TS
+from acceptance import KV_CAPACITY, MC2
 
 EVENT = re.compile(r"EngineCore_DP(\d+).*?" + _TS +
                    r".*?Total tokens (\d+), kvpool hit tokens: (\d+), need to load: (\d+)")
@@ -45,14 +46,24 @@ def seconds(stamp):
 def report(path, start, end):
     stages = defaultdict(lambda: defaultdict(list))
     processes, events, cache = {}, Counter(), Counter()
+    paths, capacities, planned = {}, {}, Counter()
     lo, hi = seconds(start), seconds(end)
 
     def scan():
         for line in lines(path):
+            evidence = MC2.search(line)
+            if evidence:
+                rank, shard, kv, graph = map(int, evidence.groups())
+                paths["dp{}tp{}".format(rank, shard)] = dict(kv_bytes=kv, graph_bytes=graph)
+            size = KV_CAPACITY.search(line)
+            if size:
+                capacities[size[1]] = int(size[2].replace(",", ""))
             if "kvpool hit tokens" in line:
                 match = EVENT.search(line)
-                if match and lo <= _secs(*match.groups()[1:6]) < hi and int(match[7]) - int(match[8]) >= 50000:
-                    events[match[1]] += 1
+                if match and lo <= _secs(*match.groups()[1:6]) < hi:
+                    planned[match[1]] += int(match[9])
+                    if int(match[7]) - int(match[8]) >= 50000:
+                        events[match[1]] += 1
             if "saved AOT compiled function to" in line:
                 cache["saved"] += 1
             elif "Directly load AOT compilation from path" in line:
@@ -75,9 +86,20 @@ def report(path, start, end):
     totals = [sum(samples[i][k].gen for i in range(4)) for k in shared if lo <= k * 10 < hi]
     if not totals:
         raise ValueError("no complete DP4 windows")
+    ranks = {str(i): [samples[i][k] for k in shared if lo <= k * 10 < hi] for i in range(4)}
+    spec = [x for values in ranks.values() for x in values if x.drafted and x.accepted is not None]
+    details = dict(bounded_mc2_workers=paths, kv_tokens_by_dp=capacities,
+                   planned_load_tokens_by_dp=planned, actual_load_tokens=None,
+                   draft_acceptance=round(sum(x.accepted for x in spec) / sum(x.drafted for x in spec), 5)
+                   if spec else None,
+                   by_dp={i: dict(running=round(mean(x.running for x in values), 2),
+                                  waiting=round(mean(x.waiting for x in values), 2),
+                                  prompt_tps=round(mean(x.prompt for x in values), 2),
+                                  generation_tps=round(mean(x.gen for x in values), 2))
+                          for i, values in ranks.items()})
     return dict(engine=dict(windows=len(totals), generation_tps=round(mean(totals), 2),
                             below_400=sum(x < 400 for x in totals), long_residual_by_dp=events,
-                            long_residual=sum(events.values())), startup=stages, aot=cache)
+                            long_residual=sum(events.values())), startup=stages, aot=cache, diagnostics=details)
 
 
 def gateway(path, start, end):

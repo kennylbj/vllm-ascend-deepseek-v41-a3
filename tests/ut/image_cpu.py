@@ -29,8 +29,11 @@ class ImageTest(unittest.TestCase):
         quant = parser._option_string_actions["--quantization"]
         if quant.choices is not None and "ascend" not in quant.choices:
             quant.choices = [*quant.choices, "ascend"]
-        for state, replay in (("0", "0"), ("0", "1"), ("1", "0"), ("1", "1")):
+        for state, replay, bounded in (("0", "0", "0"), ("0", "1", "0"), ("1", "0", "0"),
+                                       ("1", "1", "0"), ("1", "0", "1")):
+            length = 425984 if bounded == "1" else 360448
             env = dict(os.environ, DSV41_RUNTIME="docker", DSV41_KV_OFFLOAD=state,
+                       DSV41_BOUNDED_MC2=bounded, DSV41_MAX_MODEL_LEN=str(length),
                        DSV41_SWA_BOUNDED_REPLAY=replay,
                        DSV41_EXTRA_SERVE_ARGS="--disable-uvicorn-access-log --enable-request-id-headers",
                        DSV41_MODEL="/metadata", DSV41_LB_MODE="external", DSV41_API_KEY="redact-check")
@@ -42,7 +45,9 @@ class ImageTest(unittest.TestCase):
                 args = parser.parse_args(argv[1:])
             except SystemExit as exc:
                 self.fail(str(exc))
-            self.assertEqual(args.max_model_len, 360448)
+            self.assertEqual(args.max_model_len, length)
+            self.assertEqual(args.additional_config["enable_fused_mc2"], int(bounded))
+            self.assertIs(args.additional_config["multistream_overlap_shared_expert"], bounded == "0")
             self.assertEqual((args.data_parallel_size, args.tensor_parallel_size), (4, 4))
             self.assertEqual(args.max_num_batched_tokens, 4096)
             self.assertEqual(args.prefix_cache_retention_interval, 4096)
