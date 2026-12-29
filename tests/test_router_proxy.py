@@ -43,6 +43,8 @@ class FakeRank:
         self.tokenize_bodies: list = []
         self.first_token_delay = 0.0
         self.stream_gates = None
+        self.preamble = b""
+        self.token_status = 200
         self.close_next = 0          # drop the connection before answering, N times
         self.midstream_close = False  # send one chunk, then drop the connection
         self.runner: web.AppRunner | None = None
@@ -79,7 +81,7 @@ class FakeRank:
 
     async def _tokenize(self, request):
         self.tokenize_bodies.append(await request.json())
-        return web.json_response({"tokens": list(range(self.tokens)), "count": self.tokens})
+        return web.json_response({"tokens": list(range(self.tokens)), "count": self.tokens}, status=self.token_status)
 
     async def _completions(self, request):
         self.completions += 1
@@ -91,6 +93,8 @@ class FakeRank:
         if body.get("stream", True):
             resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await resp.prepare(request)
+            if self.preamble:
+                await resp.write(self.preamble)
             if self.stream_gates:
                 await asyncio.wait_for(self.stream_gates[0].wait(), 10)
             await asyncio.sleep(self.first_token_delay)
@@ -437,6 +441,91 @@ class ProxyTest(unittest.TestCase):
                             "cached_prefix_digests", "full_groups", "window_groups"):
                     self.assertIn(key, st["ranks"][0])
         run(go())
+
+
+class ProductionPathTest(unittest.TestCase):
+    def test_empty_mm_retains_long_affinity_but_salt_and_media_avoid_backlog(self):
+        async def go():
+            ranks = [FakeRank(tokens=70100) for _ in range(4)]
+            ranks[1].extra_metrics = (
+                'vllm:num_requests_running{engine="1"} 7\n'
+                'vllm:prompt_tokens_by_source_total{engine="1",source="local_compute"} 54321\n')
+            async with Harness(ranks) as h, aiohttp.ClientSession() as client:
+                router = h.router
+                for digest in prefix_router.prefix_digests(list(range(70100))):
+                    router.ranks[1].add_digest(digest)
+                router.ranks[1].active = 3
+                url = h.base + "/v1/chat/completions"
+                body = dict(messages=[dict(role="user", content="text")], stream=False)
+                async def send(**kwargs):
+                    async with client.post(url, json=dict(body, **kwargs)) as r:
+                        self.assertEqual(r.status, 200)
+                        await r.read()
+                await send(mm_processor_kwargs={}, media_io_kwargs={})
+                self.assertEqual(ranks[1].completions, 1)
+                router.ranks[0].pending_prefill = 70000
+                ranks[2].waiting = 1
+                await router._poll_load(router.ranks[2])
+                for data in (dict(cache_salt="private"), dict(mm_processor_kwargs={"x": 1}),
+                             dict(media_io_kwargs=False), dict(lora_request={}), dict(extra_keys=[]),
+                             dict(prompt_embeds="x"), dict(messages=[dict(content=[dict(type="image_url")])])):
+                    await send(**data)
+                self.assertEqual(sum(len(r.tokenize_bodies) for r in ranks), 1)
+                for r in ranks:
+                    r.token_status = 400
+                await send()
+                self.assertEqual(ranks[3].completions, 8)
+                stats = await h.stats()
+                self.assertEqual(stats["ranks"][3]["routes"], {"bypass": 7, "tokenize_error": 1})
+                self.assertEqual(stats["ranks"][1]["running"], 7)
+                self.assertEqual(stats["ranks"][1]["prompt_tokens_by_source"], {"local_compute": 54321})
+        run(go())
+
+    def test_role_is_forwarded_without_releasing_long_prefill(self):
+        async def go():
+            ranks = [FakeRank(tokens=50100) for _ in range(4)]
+            first, end = asyncio.Event(), asyncio.Event()
+            ranks[0].stream_gates = (first, end)
+            preamble = b': ping\r\n\r\ndata: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n'
+            ranks[0].preamble = preamble
+            async with Harness(ranks) as h, aiohttp.ClientSession() as client:
+                async with client.post(h.base + "/v1/completions", json=BODY) as resp:
+                    try:
+                        self.assertEqual(await resp.content.readexactly(len(preamble)), preamble)
+                        self.assertEqual(h.router.ranks[0].pending_prefill, 50100)
+                        first.set()
+                        self.assertEqual(await resp.content.readline(), b"data: first\n")
+                        self.assertEqual(h.router.ranks[0].pending_prefill, 0)
+                    finally:
+                        first.set()
+                        end.set()
+                    await resp.read()
+                self.assertEqual((await h.stats())["ranks"][0]["routes"], {"ge50k": 1})
+        run(go())
+
+    def test_sse_split_and_fallback(self):
+        self.assertFalse(prefix_router.SSEProgress().feed(
+            b'data: {"usage":{"completion_tokens":0},"choices":[{"delta":{"role":"assistant"}}]}\n'))
+        for field in ("content", "reasoning", "reasoning_content", "tool_calls", "function_call"):
+            probe = prefix_router.SSEProgress()
+            data = b'data: {"choices":[{"delta":{"' + field.encode() + b'":"x"}}]}\r\n'
+            for byte in data[:-2]:
+                self.assertFalse(probe.feed(bytes([byte])))
+            self.assertTrue(probe.feed(data[-2:]))
+        for data in (b'data: {"choices":[{"text":"1"}]}\n', b'data: [DONE]\n',
+                     b'data: bad\n', b'x' * 65537):
+            self.assertTrue(prefix_router.SSEProgress().feed(data))
+
+
+    def test_digests_match_original_native_blocks(self):
+        for n in (0, 127, 128, 129, 70100, 110311, 425984):
+            tokens = [i % 130000 for i in range(n)]
+            last = b""
+            expected = []
+            for i in range(0, n - 127, 128):
+                last = prefix_router.block_digest(last, tokens[i:i + 128])
+                expected.append(last)
+            self.assertEqual(prefix_router.prefix_digests(tokens), expected)
 
 
 if __name__ == "__main__":

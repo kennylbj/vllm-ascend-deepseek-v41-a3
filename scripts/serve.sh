@@ -238,9 +238,15 @@ fi
 # Hash the effective argv without credentials. Include file contents
 # so a patch or checkpoint revision invalidates the compiled graph namespace.
 cache_identity() {
+  local item
+  local -a effective=()
+  for item in "${ARGS[@]}"; do
+    if [ "${1:-}" = compile ] && [ "$item" = --disable-uvicorn-access-log ]; then continue; fi
+    effective+=("$item")
+  done
   {
     printf '%s\0' "$DSV41_RELEASE_ID" "$DSV41_USE_V2" "$DSV41_HCCL_BUFFSIZE" \
-      "$DSV41_HCCL_OP_EXPANSION_MODE" "${ARGS[@]}"
+      "$DSV41_HCCL_OP_EXPANSION_MODE" "${effective[@]}"
     (cd "$SELF_DIR" && export LC_ALL=C && sha256sum x0ken0-1214.sha256 patches/*/series.conf patches/*/*.patch)
   } | sha256sum | cut -d' ' -f1
 }
@@ -249,6 +255,7 @@ case "${1:-}" in
     printf '%s\n' "${ARGS[@]}"
     exit 0 ;;
   fingerprint) cache_identity; exit 0 ;;
+  compile-fingerprint) cache_identity compile; exit 0 ;;
 esac
 
 dsv41_require_profile
@@ -382,7 +389,8 @@ if [ "$DSV41_RUNTIME" = docker ]; then
   [ "$CANN" = /usr/local/Ascend/cann-9.3.0.P253 ] && [ "$PYTHON_HOME_DIR" = /usr/local/python3.12.13 ] ||
     dsv41_kv_error "Unexpected CANN/Python path"
   "$PY" "$SELF_DIR/patch_install.py" --rootfs / verify || dsv41_kv_error "补丁校验失败"
-  "$PY" "$SELF_DIR/checkpoint.py" "$DSV41_MODEL" "$DSV41_RESULTS/x0ken0-1214.pin"
+  DSV41_VERIFIED_DRAFT=$("$PY" "$SELF_DIR/checkpoint.py" "$DSV41_MODEL" "$DSV41_RESULTS/x0ken0-1214.pin" --draft)
+  export DSV41_VERIFIED_DRAFT
   "$PY" - <<'PY'
 from importlib.util import find_spec
 from pathlib import Path
@@ -445,10 +453,14 @@ if [ "$DSV41_RUNTIME" = docker ] && [ "${ROUTER_RESTART:-0}" != 1 ]; then
   # budget on every load, including worker-only restarts and pool-off launches.
   "$PY" "$SELF_DIR/host_capacity.py" 0 "$DSV41_HOST_RESERVE_GIB"
   cache_id=$(cache_identity)
-  export VLLM_CACHE_ROOT="/root/.cache/vllm/$cache_id"
+  compile_id=$(cache_identity compile)
+  cache_dir=$("$PY" "$SELF_DIR/compile_cache.py" "$compile_id")
+  export VLLM_CACHE_ROOT="$cache_dir/vllm"
+  export NUMBA_CACHE_DIR="$cache_dir/numba"
+  export PYTHONPYCACHEPREFIX="$cache_dir/pycache"
   export TORCHINDUCTOR_CACHE_DIR="$VLLM_CACHE_ROOT/inductor"
   export TRITON_CACHE_DIR="$VLLM_CACHE_ROOT/triton"
-  echo "[serve] compilation cache $cache_id"
+  echo "[serve] launch fingerprint $cache_id"
   printf '%s %s\n' "$RUN_ID" "$cache_id" > "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run.$$"
   mv -f "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run.$$" "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run"
 fi

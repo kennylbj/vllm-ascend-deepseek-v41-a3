@@ -276,6 +276,9 @@ exit 0
                            ("MAX_NUM_SEQS", "16"), ("CUDAGRAPH_SIZES", "1,2,3")):
             self.assertNotEqual(baseline, fingerprint(**{"DSV41_" + key: value}))
 
+        cmd[-1] = "compile-fingerprint"
+        self.assertEqual(fingerprint(), fingerprint(DSV41_EXTRA_SERVE_ARGS="--disable-uvicorn-access-log"))
+
     def test_replay_change_requires_a_fresh_pool(self):
         self.assert_ok(self.container())
         self.assertNotEqual(self.container("pool-health", DSV41_SWA_BOUNDED_REPLAY="1").returncode, 0)

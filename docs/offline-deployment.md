@@ -1,5 +1,7 @@
 # 离线部署指南：Kylin V10 + docker 运行时
 
+> 2026-12-29 的 v0.35.0rc1 生产组已有独立的[单次升级流程](production-perf.md)，沿用现有准入请求，长文本实验留在隔离节点。
+
 本文面向**没有外网、宿主较老**的 A3 服务器（目标机：Kylin V10 aarch64，glibc 2.28，
 Python 3.7.9，Docker 29.3.1，镜像 `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3` 已 `docker load`），
 给出从零到可服务、再到日常运维的完整步骤。每一步都有**判定点（Gate）**，失败时先看

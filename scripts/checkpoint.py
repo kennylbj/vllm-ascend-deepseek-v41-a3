@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sys
 
 
 MANIFEST = Path(__file__).with_name("x0ken0-1214.sha256")
@@ -84,9 +85,10 @@ def header(path, keys):
             require(t["dtype"] == "I8", name)
         if name.startswith("mtp.") and ".experts." in name and name.endswith(".weight"):
             require(t["dtype"] == "I8", name)
+    return set(data)
 
 
-def check(root, stamp, full):
+def check(root, stamp, full, draft=False):
     pins = {n: h for h, n in (line.split() for line in MANIFEST.read_text().splitlines())}
     for name in pins:
         if not name.endswith(".safetensors"):
@@ -96,10 +98,11 @@ def check(root, stamp, full):
     require(set(shards) | {"optional/quarot.safetensors"} == tensors, "unexpected shard list")
     require(all(p.name in tensors for p in root.glob("*.safetensors")), "mixed checkpoints")
     record = {"root": str(root.resolve()), "release": digest(MANIFEST), "files": {}}
+    names = {}
     for name in sorted(tensors):
         path = root / name
         stat = path.stat()
-        header(path, shards.get(name))
+        names[name] = header(path, shards.get(name))
         if full:
             require(digest(path) == pins[name], "weight drift " + name)
         record["files"][name] = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino]
@@ -112,7 +115,16 @@ def check(root, stamp, full):
         require(stamp.exists() and json.loads(stamp.read_text()) == record,
                 "absent or stale checkpoint pin, run make checkpoint before rollout")
     print("x0ken0 1214 verified, {} indexed shards, mode {}".format(
-        len(shards), "full SHA256" if full else "metadata and file identity"))
+        len(shards), "full SHA256" if full else "metadata and file identity"), file=sys.stderr)
+    if draft:
+        try:
+            from draft_audit import audit
+            skipped, count = audit({key: names[key] for key in shards})
+            print("DSpark verified {} inputs, {} pure main shards".format(count, skipped), file=sys.stderr)
+            return bool(skipped)
+        except Exception as exc:
+            print("DSpark audit unavailable ({}), use full loader".format(type(exc).__name__), file=sys.stderr)
+            return False
 
 
 if __name__ == "__main__":
@@ -120,5 +132,8 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("stamp", type=Path)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--draft", action="store_true")
     args = parser.parse_args()
-    check(args.root, args.stamp, args.full)
+    enabled = check(args.root, args.stamp, args.full, args.draft)
+    if args.draft:
+        print(int(enabled))

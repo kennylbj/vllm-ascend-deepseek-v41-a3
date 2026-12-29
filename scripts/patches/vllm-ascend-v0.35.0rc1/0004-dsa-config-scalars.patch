@@ -1,0 +1,75 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -1111,6 +1111,7 @@
+         text_config = vllm_config.model_config.hf_text_config
+         window_size = int(get_config_value(text_config, "sliding_window", 0))
+         self._window_size = window_size
++        self._v41_dims: dict[str, int] = {}
+         spec = getattr(vllm_config, "speculative_config", None)
+         self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
+         if self._cache_kind == "swa":
+@@ -1786,6 +1787,14 @@
+     Each concrete builder assembles only its consumer's request metadata.
+     """
+ 
++    def _model_dim(self, field: str) -> int:
++        # Immutable HF model dimensions only. Resolve lazily so a builder
++        # never needs fields that are absent for its particular KV group.
++        dims = self._v41_dims
++        if field not in dims:
++            dims[field] = int(get_config_value(self.vllm_config.model_config.hf_text_config, field))
++        return dims[field]
++
+     def build_req_metadata(
+         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
+     ) -> AscendDSAV41Metadata:
+@@ -1815,12 +1824,12 @@
+         n_local_heads = int(
+             kwargs.get(
+                 "num_query_heads",
+-                int(get_config_value(text_config, "num_attention_heads"))
++                self._model_dim("num_attention_heads")
+                 // self.vllm_config.parallel_config.tensor_parallel_size,
+             )
+         )
+-        head_dim = int(get_config_value(text_config, "head_dim"))
+-        index_topk = int(get_config_value(text_config, "index_topk"))
++        head_dim = self._model_dim("head_dim")
++        index_topk = self._model_dim("index_topk")
+         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
+         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
+         if (
+@@ -2059,7 +2068,7 @@
+ 
+     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
+         text_config = self.vllm_config.model_config.hf_text_config
+-        index_topk = int(get_config_value(text_config, "index_topk"))
++        index_topk = self._model_dim("index_topk")
+         if self._supports_device_ops and req.cache_kind == "index_k":
+             residual = req.cmp_residual
+ 
+@@ -2092,9 +2101,9 @@
+                         batch_size=req.num_reqs,
+                         max_seqlen_q=-1,
+                         max_seqlen_k=-1,
+-                        num_heads_q=int(get_config_value(text_config, "index_n_heads")),
++                        num_heads_q=self._model_dim("index_n_heads"),
+                         num_heads_k=1,
+-                        head_dim=int(get_config_value(text_config, "index_head_dim")),
++                        head_dim=self._model_dim("index_head_dim"),
+                         topk=index_topk,
+                         mask_mode=3,
+                         cmp_ratio=req.compress_ratio,
+@@ -2108,9 +2117,9 @@
+ 
+                 def build_qli_metadata() -> None:
+                     value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+-                        int(get_config_value(text_config, "index_n_heads")),
++                        self._model_dim("index_n_heads"),
+                         1,
+-                        int(get_config_value(text_config, "index_head_dim")),
++                        self._model_dim("index_head_dim"),
+                         index_topk,
+                         2,
+                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),

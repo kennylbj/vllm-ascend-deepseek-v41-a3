@@ -19,3 +19,8 @@ by its publisher and is downloaded by the user at runtime; it is not part of
 this repository.
 
 Third-party components retain their own licenses and copyright notices.
+
+The per-builder scalar cache and isolated mixed-load benchmark draw on
+CJYLZS/vllm-ascend-deepseek-v41-a2 at cc0ef836723bade4eecc5a85399a7898c3f32c8f
+(https://github.com/CJYLZS/vllm-ascend-deepseek-v41-a2).
+These implementations are specific to this A3 deployment.

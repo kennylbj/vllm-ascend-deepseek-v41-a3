@@ -262,6 +262,23 @@ restart_service() {
 run_loop() {
   log "watchdog 启动 (port=$DSV41_PORT, health=$HEALTH_URL, interval=${DSV41_CHECK_INTERVAL}s, grace=${DSV41_GRACE_PERIOD}s)"
   local unhealthy_since=0 ever_healthy=0 pool_attempts=0 recovering=0 healthy_since=-1
+  local pointer="$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run" receipt="$DSV41_PID_DIR/$DSV41_INSTANCE_ID.resume"
+  if [ -f "$receipt" ]; then
+    # Only deploy.py writes this short-lived receipt after a successful resume.
+    local now stamp expected
+    now=$(date +%s)
+    stamp=$(stat -c %Y "$receipt" 2>/dev/null || stat -f %m "$receipt") || return 1
+    expected=$(bash "$SERVE_SCRIPT" fingerprint) || return 1
+    if (( now >= stamp && now - stamp <= 120 )) && cmp -s "$pointer" "$receipt" &&
+       [ "$(awk '{print $2}' "$pointer")" = "$expected" ] && ranks_ready && is_healthy; then
+      ever_healthy=1
+      rm -f "$receipt" || return 1
+      log "Attached to verified deployment"
+    else
+      log "Invalid deployment receipt, refusing attachment"
+      return 1
+    fi
+  fi
   while true; do
     rotate_log
     if [ "$recovering" = 1 ] || { ! pool_healthy && ! (sleep 3 && pool_healthy); }; then

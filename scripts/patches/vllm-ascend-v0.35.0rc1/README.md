@@ -15,6 +15,9 @@ Baselines: **vllm-ascend v0.35.0rc1** (`4ec488863`) and **vLLM v0.35.0**
 | `../vllm-4cc0dd4/0002-deepseek-v41-effort-budgets.patch` | vLLM | Keeps `reasoning_effort` low=25 and high=50 as before the upgrade (upstream: 50 and 75). |
 | `../vllm-4cc0dd4/0003-expert-map-cpu.patch` | vLLM | Format EP startup logs from one CPU list copy. |
 | `../vllm-4cc0dd4/0004-dspark-runtime-evidence.patch` | vLLM | Report the first real DSpark FULL graph dispatch per worker for `make runtime-check`. |
+| `0003-dspark-shard-filter.patch` | vllm-ascend | Gate whole-shard filtering on the verified 1214 mapping and log each loader's count. |
+| `0004-dsa-config-scalars.patch` | vllm-ascend | Cache immutable model dimensions per builder. |
+| `../vllm-4cc0dd4/0005-optional-torchcodec.patch` | vLLM | Check for the parent package before probing the optional decoder. |
 
 ## Retired with the v0.30.0rc2 series
 

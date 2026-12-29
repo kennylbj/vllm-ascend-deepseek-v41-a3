@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import secrets
 import statistics
 import time
 
@@ -56,6 +57,39 @@ async def run_level(base_url, model, prompts, max_tokens, concurrency, headers, 
             "stream": statistics.median(streams), "ttft": statistics.median(ttfts)}
 
 
+async def mixed(session, url, model, prompts, count=44):
+    """On an isolated node, inject one cold prompt after all streams start."""
+    decoding = asyncio.Event()
+    active = 0
+
+    def first():
+        nonlocal active
+        active += 1
+        if active == count:
+            decoding.set()
+
+    def payload(prompt, length):
+        return dict(model=model, prompt=prompt, max_tokens=length, ignore_eos=True, temperature=0,
+                    stream=True, stream_options={"include_usage": True})
+
+    async def inject():
+        await asyncio.wait_for(decoding.wait(), 180)
+        if any(task.done() for task in streams):
+            raise RuntimeError("streams already finished before injection")
+        cold = secrets.token_hex(32) + " " + PARAGRAPH * 360
+        return await one_request(session, url, payload(cold, 32))
+
+    streams = [asyncio.create_task(one_request(session, url, payload(prompts[i % len(prompts)], 1024), first))
+               for i in range(count)]
+    tasks = streams + [asyncio.create_task(inject())]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default=os.environ.get("DSV41_BASE_URL", "http://127.0.0.1:8021"))
@@ -68,7 +102,10 @@ async def main():
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--dp", type=int, default=int(os.environ.get("DSV41_DP", "4")))
     ap.add_argument("--prefixes", type=int, choices=(1, 2, 4), default=4)
+    ap.add_argument("--lab-mixed", action="store_true", help="isolated lab only: 44 decodes + 1 long prefill")
     args = ap.parse_args()
+    if args.lab_mixed and (not args.api_key or args.dp != 4 or args.prefixes != 4):
+        ap.error("--lab-mixed requires auth, DP4 and 4 warm prefixes")
     headers = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
     # Routing remains cost-based. Measure placement instead of assuming affinity.
     prompts = [("Archive {} independent workload. ".format(label) * 20) + PARAGRAPH * args.prompt_repeat
@@ -83,6 +120,14 @@ async def main():
                  "temperature": 0, "stream": True,
                  "stream_options": {"include_usage": True}} for p in prompts]
         await asyncio.gather(*[one_request(session, url, p) for p in warm])
+        if args.lab_mixed:
+            before = await stable_snapshot(session, args.base_url, 4)
+            results = await mixed(session, url, args.model, prompts)
+            after = await stable_snapshot(session, args.base_url, 4, before, len(results))
+            report(before, after)
+            print("mixed median stream tok/s", statistics.median(r["decode_tps"] for r in results[:-1]),
+                  "cold TTFT s", results[-1]["ttft"], "cold cached tokens", results[-1]["cached"])
+            return
     await asyncio.sleep(2)
 
     rows = []

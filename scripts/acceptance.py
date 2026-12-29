@@ -92,17 +92,23 @@ FULL = re.compile(r"DSV41_DRAFT_FULL dp=(\d+) tp=(\d+) async=(\w+) hma=(\w+) swa
 
 def validate_runtime(lines, dp, tp, k, replay):
     workers = set()
+    loaders = {}
     decoder = False
     for line in lines:
         if "Ascend decoder bounded replay is disabled:" in line and replay:
             raise RuntimeError("bounded replay downgraded")
         if "Ascend MRV2 decoder bounded replay: layers" in line:
             decoder = True
+        for pid, shard, count in re.findall(r"DSV41_DRAFT_LOAD pid=(\d+) tp=(\d+) params=(\d+)", line):
+            require(int(count) == 125, "unexpected 1214 DSpark parameter count")
+            loaders[pid] = int(shard)
         for match in FULL.finditer(line):
             rank, shard, scheduling, hma, swa, draft = match.groups()
             require((scheduling, hma, swa, draft) == ("True", "True", str(replay), str(k)),
                     "unexpected resolved scheduler, cache or DSpark config " + match.group())
             workers.add((int(rank), int(shard)))
+    require(sorted(loaders.values()) == sorted(list(range(tp)) * dp),
+            "missing or unexpected DSpark loader evidence")
     require(workers == {(i, j) for i in range(dp) for j in range(tp)},
             "missing or unexpected DSpark FULL worker evidence " + str(sorted(workers)))
     require(decoder == replay, "decoder replay mode mismatch or missing startup evidence")
@@ -115,6 +121,14 @@ def runtime_check(env, headers, ranks):
     require(re.fullmatch(r"dsv41rc1-\d{8}_\d{6}-\d+", run_id), "invalid run identifier")
     require(fingerprint == env["DSV41_EXPECTED_CACHE_ID"], "effective launch settings changed")
     log = Path(env["DSV41_RESULTS"]) / ("serve_" + run_id + ".log")
+    if env.get("DSV41_RUNTIME") == "docker":
+        for rank in ranks:
+            try:
+                read_url(rank + "/v1/models", {})
+            except urllib.error.HTTPError as exc:
+                require(exc.code in (401, 403), "unexpected anonymous model status")
+            else:
+                raise RuntimeError("unauthenticated model access")
     # A successful prefill alone doesn't prove that draft decode used a graph.
     for rank in ranks:
         body = dict(model=env["DSV41_SERVED_NAME"], max_tokens=32, temperature=0,

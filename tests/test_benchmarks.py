@@ -81,3 +81,23 @@ class BenchTests(unittest.TestCase):
             asyncio.run(go())
         for i in range(4):
             self.assertEqual(captured.getvalue().count("rank {} requests=1 acceptance=60.0%".format(i)), 3)
+
+    @unittest.skipUnless(web, "aiohttp required")
+    def test_mixed_cold_prompt_follows_all_first_tokens(self):
+        async def go():
+            gate = asyncio.Event()
+            warm = []
+            async def fake(session, url, payload, on_first=None):
+                if on_first:
+                    warm.append(payload["prompt"])
+                    on_first()
+                    await gate.wait()
+                    return "warm"
+                self.assertEqual(warm, list("ABCD"))
+                self.assertGreater(len(payload["prompt"]), 50000)
+                gate.set()
+                return "cold"
+            with patch.object(bench_dual, "one_request", fake):
+                result = await bench_dual.mixed(None, "url", "model", list("ABCD"), 4)
+            self.assertEqual(result, ["warm"] * 4 + ["cold"])
+        asyncio.run(go())

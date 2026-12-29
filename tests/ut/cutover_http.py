@@ -21,6 +21,8 @@ class Endpoint(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/v1/models":
+            return self.reply({}, 401)
         if self.path == "/health":
             if self.server.server_port == 18020 and not supervisor_up:
                 return self.reply("loading", 503)
@@ -98,7 +100,7 @@ if __name__ == "__main__":
                        DSV41_RESULTS=tmp, DSV41_PID_DIR=tmp, DSV41_LOG_DIR=tmp,
                        DSV41_SWA_BOUNDED_REPLAY=str(int(replay)), DSV41_BASE_URL="http://127.0.0.1:18021")
             log = "Ascend MRV2 decoder bounded replay: layers 20-39\n" if replay else ""
-            log += "".join(f"DSV41_DRAFT_FULL dp={i} tp={j} async=True hma=True swa={replay} k=5\n"
+            log += "".join(f"DSV41_DRAFT_LOAD pid={4*i+j} tp={j} params=125\nDSV41_DRAFT_FULL dp={i} tp={j} async=True hma=True swa={replay} k=5\n"
                            for i in range(4) for j in range(4))
             (base / ("serve_" + run + ".log")).write_text(log)
             for pool in ("0", "1"):

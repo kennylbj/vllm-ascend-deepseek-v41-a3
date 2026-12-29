@@ -58,7 +58,7 @@ import os
 import re
 import sys
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -116,8 +116,12 @@ def prefix_digests(tokens: list[int], block_size: int = BLOCK_SIZE) -> list[byte
     out: list[bytes] = []
     previous = b""
     blocks = len(tokens) // block_size
+    # Match block_digest's native unsigned encoding, ignoring a partial tail.
+    buf = memoryview(array.array("I", tokens))
     for i in range(blocks):
-        previous = block_digest(previous, tokens[i * block_size:(i + 1) * block_size])
+        h = hashlib.blake2b(previous, digest_size=16)
+        h.update(buf[i * block_size:(i + 1) * block_size])
+        previous = h.digest()
         out.append(previous)
     return out
 
@@ -208,11 +212,15 @@ class Rank:
     healthy: bool = False  # set by the first /health probe
     # Token-level load, maintained by the router itself (instant, no scrape lag).
     inflight_tokens: int = 0     # prompt tokens of requests currently on this rank
-    pending_prefill: int = 0     # uncached prompt tokens not yet at first response byte
+    pending_prefill: int = 0     # uncached prompt tokens awaiting generation
     # Scraped from the rank's /metrics (None until the first successful scrape).
     kv_usage: float | None = None
     waiting: int | None = None
     kv_cache_size_tokens: float | None = None
+    running: int | None = None
+    sources: dict[str, float] = field(default_factory=dict)
+    routes: Counter = field(default_factory=Counter)
+    avoidances: int = 0
     load_ts: float = 0.0
     consecutive_queued: int = 0
     # Live prefix digest -> bit mask of the KV cache groups holding it.
@@ -382,8 +390,57 @@ class Decision:
     prompt_tokens: int = 0
     uncached: list[int] = field(default_factory=list)  # per rank
 
+    reason: str = ""
+
+    def bucket(self, idx: int) -> str:
+        if self.reason:
+            return self.reason
+        estimate = self.uncached_for(idx)
+        return "ge50k" if estimate >= 50000 else "4k_to_50k" if estimate >= 4096 else "lt4k"
+
     def uncached_for(self, idx: int) -> int:
         return self.uncached[idx] if idx < len(self.uncached) else 0
+
+
+class SSEProgress:
+    """Observe vLLM's one-data-line events. Never hold back the proxy stream."""
+
+    def __init__(self):
+        self.tail = bytearray()
+
+    def feed(self, chunk: bytes) -> bool:
+        if len(self.tail) + len(chunk) > 65536:
+            return True  # unknown frame, fail open for accounting only
+        self.tail.extend(chunk)
+        start = 0
+        while True:
+            end = self.tail.find(b"\n", start)
+            if end < 0:
+                del self.tail[:start]
+                return False
+            line = self.tail[start:end].strip()
+            start = end + 1
+            if not line or line.startswith((b":", b"id:", b"event:", b"retry:")):
+                continue
+            if not line.startswith(b"data:"):
+                return True
+            data = line[5:].strip()
+            if not data:
+                continue
+            try:
+                event = json.loads(data)
+                # Continuous usage can accompany the initial role frame.
+                if event.get("error") or (event.get("usage") and not event.get("choices")):
+                    return True
+                for choice in event.get("choices", []):
+                    delta = choice.get("delta") or {}
+                    if choice.get("text") or choice.get("finish_reason") or any(
+                        delta.get(k) for k in ("content", "reasoning", "reasoning_content",
+                                               "tool_calls", "function_call", "refusal")
+                    ):
+                        return True
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                return True  # includes [DONE] and non-JSON streams
 
 
 class _Load:
@@ -627,6 +684,21 @@ class Router:
             rank.consecutive_queued = rank.consecutive_queued + 1 if rank.load_is_fresh(now) else 1
         else:
             rank.consecutive_queued = 0
+        rank.running = load.get("running")
+        rank.sources = {}
+        for line in text.splitlines():
+            if not line.startswith("vllm:prompt_tokens_by_source_total{"):
+                continue
+            sample = _METRIC_SAMPLE.match(line)
+            if sample:
+                source = dict(_METRIC_LABEL.findall(sample[2])).get("source")
+                if source in ("local_compute", "local_cache_hit", "external_kv_transfer"):
+                    try:
+                        value = float(sample[3].split()[0])
+                    except (ValueError, IndexError):
+                        continue
+                    if 0 <= value < float("inf"):
+                        rank.sources[source] = rank.sources.get(source, 0) + value
         rank.kv_usage = load.get("kv_usage")
         rank.waiting = int(load["waiting"]) if "waiting" in load else None
         rank.kv_cache_size_tokens = load.get("kv_cache_size_tokens")
@@ -637,7 +709,11 @@ class Router:
         # Token IDs alone do not identify salted, LoRA or multimodal KV.
         if any(body.get(k) is not None for k in (
                 "cache_salt", "prompt_embeds", "extra_keys", "lora_request",
-                "mm_processor_kwargs", "media_io_kwargs", "multi_modal_data")):
+                "multi_modal_data")):
+            return None
+        if any(body.get(k) not in (None, {}) for k in ("mm_processor_kwargs", "media_io_kwargs")):
+            return None
+        if "messages" in body and not isinstance(body["messages"], list):
             return None
         for msg in body.get("messages") or ():
             if not isinstance(msg, dict):
@@ -698,7 +774,7 @@ class Router:
                     data = await resp.json()
             except Exception:  # noqa: BLE001
                 continue
-            tokens = data.get("tokens")
+            tokens = data.get("tokens") if isinstance(data, dict) else None
             if isinstance(tokens, list):
                 break
             tokens = None
@@ -721,8 +797,15 @@ class Router:
     def _candidates(self) -> list[Rank]:
         return [r for r in self.ranks if r.healthy] or list(self.ranks)
 
-    def _least_active(self) -> int:
-        return min(self._candidates(), key=lambda r: (r.active, r.index)).index
+    def _unknown(self, reason: str) -> Decision:
+        if self.policy == "legacy":
+            idx = min(self._candidates(), key=lambda r: (r.active, r.index)).index
+            self.stats["fallback"] += 1
+        else:
+            # A zero match vector retains the skew guard, saturation and
+            # outstanding prefill costs without inventing a prompt length.
+            idx = self._choose_cost([0] * len(self.ranks), 0)
+        return Decision(idx, reason=reason)
 
     def _choose_rank(self, body_key: bytes, matched: list[int], prompt_tokens: int = 0) -> int:
         if self.policy == "legacy":
@@ -760,7 +843,9 @@ class Router:
                 and prompt_tokens <= (1 - rank.kv_usage) * rank.kv_cache_size_tokens
             )
             choice = min(alternatives, key=lambda r: score(r, True), default=choice)
-        if choice is not min(candidates, key=lambda r: score(r, False)):
+        unpenalized = min(candidates, key=lambda r: score(r, False))
+        if choice is not unpenalized:
+            unpenalized.avoidances += 1
             self.stats["sat_avoid"] += 1
         if best > 0:
             if matched[choice.index] == best:
@@ -804,27 +889,34 @@ class Router:
         try:
             data = json.loads(body)
         except Exception:  # noqa: BLE001
-            return Decision(self._least_active())
+            return self._unknown("invalid")
         if not isinstance(data, dict):
-            return Decision(self._least_active())
+            return self._unknown("invalid")
         payload = self._tokenize_payload(data)
         if payload is None:
-            return Decision(self._least_active())
+            return self._unknown("bypass")
         key = self._body_key(payload)
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
         tokens = await self._tokenize(payload, headers, key)
+        if tokens is None:
+            return self._unknown("tokenize_error")
         matched = [0] * n
         prompt_tokens = 0
         if tokens:
             prompt_tokens = len(tokens)
-            digests = prefix_digests(tokens, self.block_size)
+            try:
+                digests = prefix_digests(tokens, self.block_size)
+            except (TypeError, OverflowError, ValueError):
+                self.token_cache.pop(key, None)
+                self.token_cache_tokens = sum(map(len, self.token_cache.values()))
+                return self._unknown("tokenize_error")
             # Replayed SWA groups are absent from the prefix event stream.
             # Still require all observed groups (including cacheable draft KV).
             rewind = (self.replay_tokens + self.block_size - 1) // self.block_size
             matched = [max(0, rank.matched_blocks(digests) - rewind) for rank in self.ranks]
         rank_index = self._choose_rank(key, matched, prompt_tokens)
         uncached = [max(prompt_tokens - m * self.block_size, 0) for m in matched]
-        return Decision(rank_index, prompt_tokens, uncached)
+        return Decision(rank_index, prompt_tokens, uncached, "short" if prompt_tokens < self.block_size else "")
 
     # ---- proxies ---------------------------------------------------------
     async def proxy(self, request: web.Request, forced_rank: int | None = None) -> web.StreamResponse:
@@ -844,6 +936,8 @@ class Router:
             if not rank.healthy and len(order) > 1:
                 continue
             self.stats["requests"] += 1
+            if request.path in COMPLETION_PATHS and request.method == "POST":
+                rank.routes[decision.bucket(idx)] += 1
             for attempt in (0, 1):
                 load = _Load(rank, decision.prompt_tokens, decision.uncached_for(idx))
                 try:
@@ -890,7 +984,10 @@ class Router:
         for key, value in upstream.headers.items():
             if key.lower() not in HOP_BY_HOP:
                 out.headers[key] = value
-        if "text/event-stream" in upstream.headers.get("Content-Type", ""):
+        progress = None
+        if upstream.content_type == "text/event-stream":
+            if load.pending and not upstream.headers.get("Content-Encoding"):
+                progress = SSEProgress()
             out.headers.setdefault("Cache-Control", "no-cache")
         try:
             await out.prepare(request)
@@ -900,7 +997,9 @@ class Router:
             return out
         try:
             async for chunk in upstream.content.iter_any():
-                load.first_byte()
+                if load.pending and (progress is None or progress.feed(chunk)):
+                    load.first_byte()
+                    progress = None
                 await out.write(chunk)
         except ConnectionResetError:
             pass  # client went away; closing upstream below aborts the request
@@ -970,6 +1069,9 @@ class Router:
                        "window_groups": sum(1 for need in r.groups.values() if need is not None),
                        "inflight_tokens": r.inflight_tokens,
                        "pending_prefill": r.pending_prefill,
+                       "running": r.running, "prompt_tokens_by_source": r.sources,
+                       "load_fresh": r.load_is_fresh(time.monotonic()),
+                       "routes": dict(r.routes), "sat_avoid": r.avoidances, "resets": r.resets,
                        "kv_usage": r.kv_usage, "waiting": r.waiting,
                        "kv_cache_size_tokens": r.kv_cache_size_tokens} for r in self.ranks],
             "digest_evicted": sum(r.evicted for r in self.ranks),

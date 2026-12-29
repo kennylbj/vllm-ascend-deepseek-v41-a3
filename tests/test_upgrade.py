@@ -111,10 +111,10 @@ class UpgradeTests(unittest.TestCase):
             acceptance.assert_increase("rank1", {}, before, names)
 
     def test_runtime_requires_each_rank_and_real_graph(self):
-        lines = ["DSV41_DRAFT_FULL dp={} tp={} async=True hma=True swa=False k=5".format(i, j)
+        lines = ["DSV41_DRAFT_LOAD pid={0}{1} tp={1} params=125\nDSV41_DRAFT_FULL dp={0} tp={1} async=True hma=True swa=False k=5".format(i, j)
                  for i in range(4) for j in range(4)]
         acceptance.validate_runtime(lines, 4, 4, 5, False)
-        for bad in (lines[:-1], lines[1:] + [lines[1]], ["capturing graph"],
+        for bad in ([l.replace("params=125", "params=124") for l in lines], lines[:-1], lines[1:] + [lines[1]], ["capturing graph"],
                     [line.replace("async=True", "async=False") for line in lines],
                     [line.replace("hma=True", "hma=False") for line in lines]):
             with self.assertRaises(RuntimeError):
@@ -134,7 +134,7 @@ class UpgradeTests(unittest.TestCase):
             pointer = Path(tmp) / "fixture.run"
             log = Path(tmp) / ("serve_" + run + ".log")
             log.write_text("".join(
-                "DSV41_DRAFT_FULL dp={} tp={} async=True hma=True swa=False k=5\n".format(i, j)
+                "DSV41_DRAFT_LOAD pid={0}{1} tp={1} params=125\nDSV41_DRAFT_FULL dp={0} tp={1} async=True hma=True swa=False k=5\n".format(i, j)
                 for i in range(4) for j in range(4)))
             ranks = ["http://rank{}".format(i) for i in range(4)]
             headers = {"Authorization": "Bearer fixture"}

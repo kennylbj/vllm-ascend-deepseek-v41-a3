@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Atlas A3 v0.35.0rc1
 
+- Add a [single-cutover launcher](docs/production-perf.md) with a pre-drain compatibility check, an independent container, a recorded rollback target and a verified watchdog handoff.
+- Preserve text affinity for empty media options, charge streamed prefill until generation begins, and expose per-rank estimates alongside engine token-source counters.
+- Filter DSpark shards only after verifying the 1214 mappings, cache immutable attention dimensions, isolate compiled artifacts by runtime and avoid probing a missing torchcodec parent package.
+- Add a read-only DP4 and gateway report and an isolated mixed-load option to the existing benchmark.
+
 - Accept the four unindexed 1×1 Engram placeholders in x0ken0's `engram_extra.safetensors`. Keep the full embedding checks and SHA-256 verification. Report the shard, tensor, expected shape and dtype on mismatch.
 
 - Default the standalone KV pool to 256 GiB per node to preserve the production 16 GiB × 16 worker allocation. Keep 128 GiB of host reserve.

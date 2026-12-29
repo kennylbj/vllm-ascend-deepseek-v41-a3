@@ -125,13 +125,15 @@ digest_i = BLAKE2b(digest_{i-1} || tokens[i*128:(i+1)*128])
 `medium` 的旧事件，CPU、DRAM 和远端事件不参与本地亲和估算。父块在任何组里都未知时
 跳过该段，避免把前缀中间的块当作起点。block 大小与 `--block-size` 不同的事件忽略。
 
+纯文本的空 `mm_processor_kwargs` 和 `media_io_kwargs` 与省略等价。盐、LoRA、多媒体和额外键绕过分词，仅按已知负载选路。SSE 的角色、空增量和心跳保留待处理量，正文、推理或工具增量才释放。旁路观察最多保留 64 KiB，编码或格式未知时回退到原有释放方式。上游字节直接转发。
+
 ### 3.2 打分策略（`DSV41_ROUTER_POLICY=cost`，默认）
 
 对每个健康 rank 计算一个分数，**单位全部是 token**，取最低者（并列取 active 更少者）：
 
 ```
 score(rank) = 该 rank 上未命中的 prompt token
-            + PREFILL_WEIGHT × 该 rank 上已派发、尚未产出首个响应字节的 prefill token
+            + PREFILL_WEIGHT × 该 rank 上已派发、尚未产出有效生成内容的 prefill token
             + SAT_PENALTY    （若该 rank 饱和：KV 使用率 ≥ KV_HIGH，或 num_requests_waiting > 0）
 ```
 
@@ -155,7 +157,7 @@ score(rank) = 该 rank 上未命中的 prompt token
 只差 1–2 个，所以按请求数的旧策略看不到这个失衡，rank0 因 KV 抖动命中率从 84% 掉到 58%。
 
 `/router/stats` 的 `spills` 是“没有选中命中最长的 rank”的次数，`sat_avoid` 是“因为饱和罚分
-或高水位避让改变了选择”的次数，`fallback` 是完全没有命中的请求数。
+或高水位避让改变了选择”的次数，`fallback` 统计无本地前缀估算收益的选择，含绕过和分词失败。
 
 **legacy 策略**（`DSV41_ROUTER_POLICY=legacy`，回退用）：命中最长者优先；并列取 active 少者；
 没有命中时先查 `sticky` 表（`prompt body hash → rank`，最多 50k 条，LRU），再取 active 最少者；
@@ -223,15 +225,17 @@ curl --noproxy '*' http://127.0.0.1:8021/router/stats \
   `kv_cache_spec_sliding_window`，router 会要求所有组都持有完整前缀，从而明显低估
   命中长度，此时应回滚路由文件；
 - `inflight_tokens`：正在该 rank 上的请求的 prompt token 之和（KV 占用的近似）；
-- `pending_prefill`：已派发但尚未出首个响应字节的未命中 prompt token（prefill 排队量）；
+- `pending_prefill`：已派发但尚未返回有效生成内容的未命中 prompt token（prefill 排队量）；
 - `kv_usage` / `waiting` / `kv_cache_size_tokens`：最近一次抓到的占用率、等待请求数和
   KV token 容量（`null` 表示尚未收到该值）；
 - `affinity_hits`：选中了命中最长的 rank 的请求数；
 - `spills`：有命中、但因负载打分选了别的 rank 的请求数；
 - `sat_avoid`：因饱和罚分或高水位避让而改变了选择的请求数；
-- `fallback`：完全没有命中的请求数（legacy 下还包括 skew 切换）；
+- `fallback`：未观察到可用本地命中或无法估算的选择次数（legacy 下还包括 skew 切换）；
 - `digest_evicted` / `digest_resets`：digest 表被安全上限淘汰的条数 / vLLM 清空前缀缓存的次数；
 - `events`：消费的 KV 事件条数。
+
+每个 rank 的 `routes` 按派发尝试计数。`bypass`、`invalid`、`tokenize_error`、`short` 分别表示隔离或不可估算、非法 JSON、分词失败、短于一个块。其余按估算未命中 token 量分为 `lt4k`、`4k_to_50k`、`ge50k`，边界为 4096 和 50000。另有 `running`、`load_fresh`、被避让次数 `sat_avoid`、事件重置 `resets`。读取 `prompt_tokens_by_source` 时只比较新鲜、未重置的同一进程计数差值，区分 `local_compute`、`local_cache_hit`、`external_kv_transfer`。缺少序列表示未知。
 
 `GET /metrics` 合并各 rank 的 Prometheus 文本并去重 HELP/TYPE。已有 `engine`
 标签的样本保持原样。HTTP、进程、Python 和 tool parser 等无 `engine` 标签的样本

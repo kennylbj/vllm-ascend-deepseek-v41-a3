@@ -96,7 +96,7 @@ def report(before, after):
     return None
 
 
-async def one_request(session, url, payload):
+async def one_request(session, url, payload, on_first=None):
     import aiohttp
     start = time.perf_counter()
     first = last = None
@@ -115,6 +115,8 @@ async def one_request(session, url, payload):
             usage = chunk.get("usage") or usage
             if any(choice.get("text") for choice in chunk.get("choices", [])):
                 last = time.perf_counter()
+                if first is None and on_first:
+                    on_first()
                 first = first or last
         else:
             raise RuntimeError("missing SSE terminator")

@@ -146,3 +146,18 @@ run_loop
 """)
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertEqual(recovered.stdout.count("start"), 3)
+
+    def test_receipt_only_for_verified_launch(self):
+        body = """
+pool_healthy() { return 0; }
+ranks_ready() { return 0; }
+is_healthy() { return 0; }
+bash() { [ "$2" = fingerprint ] || exit 11; echo current; }
+sleep() { test ! -e "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.resume" || exit 12; exit 0; }
+echo 'run current' > "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run"
+echo "run $key" > "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.resume"
+run_loop
+"""
+        for key, code in (("current", 0), ("previous", 1)):
+            result = self.simulate("key=" + key + "\n" + body)
+            self.assertEqual(result.returncode, code, result.stderr)

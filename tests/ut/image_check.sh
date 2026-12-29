@@ -24,6 +24,7 @@ cp /tmp/original "$target"
 patches apply
 patches verify
 python3 -m tests.ut.runtime_evidence
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 ATEN_CPU_CAPABILITY=default python3 -m tests.ut.perf_image
 source scripts/common.sh
 source scripts/kv_offload.sh
 dsv41_kv_meta_config > /tmp/meta.conf

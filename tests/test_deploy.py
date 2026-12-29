@@ -1,0 +1,167 @@
+"""Failure injection without Docker, systemd, an accelerator or real credentials."""
+from pathlib import Path
+import hashlib
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import compile_cache
+import deploy
+
+
+class DeployTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.old = Mock(root=self.base / "old", env={"MODEL": "/weights"})
+        self.new = Mock(root=self.base / "new", env={"MODEL": "/weights"})
+        self.plan = dict(owner="manual", previous_digest="old", candidate_digest="new", old_id="123",
+                         pin_digest=hashlib.sha256(b"pin").hexdigest())
+        self.old.identity.return_value = "123"
+        self.old.pin = self.new.pin = self.base / "pin"
+        self.old.pin.write_text("pin")
+        self.stages = []
+        self.events = []
+        for name, svc in (("old", self.old), ("new", self.new)):
+            svc.stop.side_effect = lambda owner, n=name: self.events.append("stop " + n)
+            svc.launch.side_effect = lambda owner, n=name: self.events.append("launch " + n)
+
+    def transition(self, rollback=False):
+        with patch.object(deploy, "preflight", return_value=self.plan.copy()), patch.object(deploy, "run"), \
+             patch.object(deploy, "snapshot", side_effect=lambda root: root.name):
+            deploy.transition(self.old, self.new, self.plan, self.stages.append, rollback)
+
+    def test_once_and_explicit_rollback(self):
+        self.transition()
+        self.assertEqual(self.stages[-1], "active")
+        self.transition(True)
+        self.assertEqual(self.events, ["stop old", "launch new", "stop new", "launch old"])
+        self.assertEqual(self.stages[-1], "restored")
+
+    def test_launch_failure_rolls_back_after_stop_only(self):
+        self.new.launch.side_effect = RuntimeError("decode")
+        with self.assertRaisesRegex(RuntimeError, "decode"):
+            self.transition()
+        self.new.launch.assert_called_once()
+        self.assertEqual(self.events, ["stop old", "stop new", "launch old"])
+        self.assertEqual(self.stages[-1], "restored")
+
+    def test_unknown_owner_or_shutdown_aborts(self):
+        self.old.stop.side_effect = RuntimeError("drain")
+        with self.assertRaisesRegex(RuntimeError, "drain"):
+            self.transition()
+        self.new.launch.assert_not_called()
+        self.old.identity.return_value = "changed"
+        with self.assertRaisesRegex(RuntimeError, "identity"):
+            self.transition(True)
+        self.new.stop.assert_not_called()
+        self.old.identity.return_value = "123"
+        self.new.stop.side_effect = RuntimeError("busy")
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            self.transition(True)
+        self.old.launch.assert_not_called()
+
+    def test_unit_override_does_not_clobber_foreign_config(self):
+        path = self.base / "dropin" / "90.conf"
+        with patch.object(deploy, "DROPIN", path), patch.object(deploy, "run"):
+            deploy.switch_unit(True)
+            self.assertIn("ExecStart=\n", path.read_text())
+            deploy.switch_unit(False)
+            self.assertFalse(path.exists())
+            path.write_text("not ours")
+            for target in (True, False):
+                with self.assertRaises(RuntimeError):
+                    deploy.switch_unit(target)
+            self.assertEqual(path.read_text(), "not ours")
+
+    def test_config_clone_and_preflight(self):
+        for service in (self.old, self.new):
+            shutil.copytree(ROOT / "scripts", service.root / "scripts")
+            (service.root / "config").mkdir()
+        conf = self.old.root / "config/dsv41.env"
+        deploy.atomic(conf, """DSV41_RUNTIME=docker
+DSV41_LB_MODE=external
+DSV41_MODEL=/data/weights
+DSV41_API_KEY='fake private key'
+DSV41_PID_DIR=/run/dsv41
+DSV41_MAX_MODEL_LEN=425984
+DSV41_STATE_DIR=/data/a3-v035rc1
+""")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DSV41_")}
+        with patch.dict(os.environ, env, clear=True), patch.object(deploy, "ROOT", self.new.root):
+            old = deploy.Service(self.old.root)
+            deploy.initialize(old)
+            new = deploy.Service(self.new.root)
+            self.assertEqual(old.env["API_KEY"], new.env["API_KEY"])
+            self.assertNotEqual(old.pointer, new.pointer)
+            self.assertEqual(old.script("serve", "print-args", capture=True),
+                             new.script("serve", "print-args", capture=True))
+            system_run = deploy.run
+            def run(*args, **kwargs):
+                if args[0] == "docker":
+                    return "linux/arm64 " + old.env["RELEASE_ID"] if args[1] == "image" else ""
+                return system_run(*args, **kwargs)
+            with patch.object(old, "check_processes"), patch.object(deploy, "run", side_effect=run), \
+                 patch.object(old, "check_live", return_value="123"), \
+                 patch.object(deploy, "systemd_active", return_value=False), patch.object(old, "watchdog", return_value=3):
+                plan = deploy.preflight(old, new)
+                self.assertNotIn("fake private key", str(plan))
+                self.assertEqual(plan["owner"], "manual")
+                new.env["STATE_DIR"] = old.env["STATE_DIR"]
+                with self.assertRaisesRegex(RuntimeError, "shared"):
+                    deploy.preflight(old, new)
+
+    def test_corrupt_cache_namespace_never_reused(self):
+        def select(ident="chip1"):
+            return compile_cache.select(self.base, "release", ident)
+        path, state = select()
+        self.assertEqual(state, "cold")
+        self.assertEqual(select(), (path, "existing"))
+        self.assertNotEqual(select("chip2")[0], path)
+        self.assertNotEqual(select(None)[0], select(None)[0])
+        (path / ".namespace").write_text("incomplete")
+        self.assertNotEqual(select()[0], path)
+        (path / ".namespace").write_text(path.name)
+        (path / "vllm").symlink_to(self.base)
+        self.assertNotEqual(select()[0], path)
+
+    def test_changed_pin_or_old_container_still_running(self):
+        self.new.pin.write_text("not the prepared pin")
+        with self.assertRaisesRegex(RuntimeError, "changed deployment"):
+            self.transition()
+        self.old.stop.assert_not_called()
+        self.new.pin.write_text("pin")
+        self.old.confirm_stopped.side_effect = RuntimeError("still running")
+        for rollback in (False, True):
+            with self.assertRaisesRegex(RuntimeError, "still running"):
+                self.transition(rollback)
+        self.new.launch.assert_not_called()
+        self.new.stop.assert_not_called()
+        self.old.launch.assert_not_called()
+
+    def test_real_launch_sequence_with_failed_resume(self):
+        env = dict(CONTAINER="fixture", PORT="8021", DP_SUPERVISOR_PORT="8020", DP_BASE_PORT="8022",
+                   RESULTS=str(self.base), PID_DIR=str(self.base), INSTANCE_ID="fixture",
+                   DRAIN_FILE=str(self.base / "drain"), SERVE_PID_FILE=str(self.base / "serve.pid"))
+        with patch.object(deploy, "config", return_value=env):
+            service = deploy.Service(ROOT)
+        def command(name, *args, **kwargs):
+            self.assertTrue(service.drain.exists())
+            self.events.append((name,) + args)
+            if name == "serve":
+                Path(env["SERVE_PID_FILE"]).write_text("23456")
+            if args == ("resume",):
+                raise RuntimeError("failed admission")
+        with patch.object(service, "script", side_effect=command), patch.object(deploy, "healthy", return_value=True), \
+             patch.object(deploy.Path, "exists", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "failed admission"):
+                service.launch("manual")
+        self.assertTrue(service.drain.exists())
+        self.assertFalse(service.pointer.with_suffix(".resume").exists())
+        self.assertEqual(self.events, [("container", "up"), ("serve",), ("watchdog", "resume")])
