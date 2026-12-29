@@ -23,7 +23,7 @@ class KVOffloadTest(unittest.TestCase):
         model = self.base / "model"
         model.mkdir()
         (model / "config.json").write_text("{}")
-        self.conf = self.base / "logs/kv/dsv41-test/v035-device_sdma-5100-6100-8100-128"
+        self.conf = self.base / "logs/kv/dsv41-test/v035-device_sdma-5100-6100-8100-256"
         self.calls = self.base / "docker.log"
         self.sidecar = self.base / "dsv41-test-mmc-meta"
         self.provider = self.base / "dsv41-test-mmc-provider"
@@ -42,7 +42,7 @@ class KVOffloadTest(unittest.TestCase):
         self.stub("curl", '''#!/bin/bash
 if [ "${MOCK_NOT_READY:-0}" = 1 ]; then exit 1; fi
 n=0
-if [ -f "$MOCK_DIR/dsv41-test-mmc-provider" ]; then n=${MOCK_CAPACITY:-137438953472}; fi
+if [ -f "$MOCK_DIR/dsv41-test-mmc-provider" ]; then n=${MOCK_CAPACITY:-274877906944}; fi
 echo 'memcache_total_capacity_bytes{medium="dram"}' "$n"
 ''')
         self.stub("flock", "#!/bin/bash\nexit 0\n")
@@ -73,11 +73,14 @@ echo 'memcache_total_capacity_bytes{medium="dram"}' "$n"
         self.assert_ok(self.container())
         config = (self.conf / "mmc-local.conf").read_text()
         for value in ("127.0.0.1:5100", "127.0.0.1:6100", "protocol = device_sdma",
-                      "local_service.dram.size = 0GB", "local_service.max.dram.size = 128GB",
+                      "local_service.dram.size = 0GB", "local_service.max.dram.size = 256GB",
                       "hbm.size = 0GB", "storage.enabled = false"):
             self.assertIn(value, config)
         self.assert_ok(self.container("pool-health"))
-        self.assertIn("dram.size = 128GB", (self.conf / "mmc-local-standalone.conf").read_text())
+        provider = (self.conf / "mmc-local-standalone.conf").read_text()
+        self.assertIn("local_service.dram.size = 256GB", provider)
+        self.assertIn("local_service.max.dram.size = 256GB", provider)
+        self.assertIn("host_capacity.py 256 128", self.calls.read_text())
         self.assertIn("mmc-local-standalone.conf", self.provider.read_text())
         self.assertEqual(self.calls.read_text().count("run -d --pull=never"), 3)
         self.assert_ok(self.container("down", DSV41_KV_OFFLOAD="0"))
@@ -129,7 +132,7 @@ echo 'memcache_total_capacity_bytes{medium="dram"}' "$n"
 
     def test_configuration_change_requires_down(self):
         self.assert_ok(self.container())
-        result = self.container(DSV41_KV_POOL_GIB="64")
+        result = self.container(DSV41_KV_POOL_GIB="128")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("配置不匹配", result.stderr)
         self.assertEqual(self.calls.read_text().count("run -d --pull=never"), 3)
@@ -166,6 +169,9 @@ echo 'memcache_total_capacity_bytes{medium="dram"}' "$n"
         self.assertTrue(self.sidecar.exists())
 
     def test_partial_startup_and_bad_config(self):
+        legacy = self.container(DSV41_KV_DRAM_GIB_PER_WORKER="16")
+        self.assertNotEqual(legacy.returncode, 0)
+        self.assertIn("DSV41_KV_POOL_GIB=256", legacy.stderr)
         for env in (dict(DSV41_KV_DRAM_GIB_PER_WORKER="8"), dict(DSV41_KV_PROTOCOL="host_shm"),
                     dict(DSV41_SKIP_PATCHES="1"), dict(MOCK_IMAGE="bad", DSV41_KV_OFFLOAD="0"),
                     dict(MOCK_CAPACITY="0")):

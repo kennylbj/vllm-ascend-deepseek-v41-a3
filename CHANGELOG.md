@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Atlas A3 v0.35.0rc1
 
+- Default the standalone KV pool to 256 GiB per node to preserve the production 16 GiB × 16 worker allocation. Keep 128 GiB of host reserve.
+
 - Close the router if drain or pool invalidation fails. Preserve the KV pool when Docker cannot confirm worker shutdown.
 - Guard Docker parameter changes with `make drain-stop` and `make resume`. Verify the supervisor, router, ranks, launch settings and cached token coverage.
 - Require private service-owned configuration files and explicit approval of reduced Docker profiles. Keep bounded replay disabled by default.

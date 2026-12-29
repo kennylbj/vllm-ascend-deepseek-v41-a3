@@ -11,7 +11,8 @@ if dsv41_kv_supported; then
 else
   : "${DSV41_KV_OFFLOAD:=0}"
 fi
-: "${DSV41_KV_POOL_GIB:=128}"
+# One provider preserves the production DP4 x TP4 x 16 GiB total.
+: "${DSV41_KV_POOL_GIB:=256}"
 : "${DSV41_KV_PROTOCOL:=device_sdma}"
 : "${DSV41_HOST_RESERVE_GIB:=128}"
 : "${DSV41_KV_META_PORT:=5100}"

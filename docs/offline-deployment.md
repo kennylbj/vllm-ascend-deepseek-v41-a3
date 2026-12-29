@@ -126,7 +126,7 @@ vi config/dsv41.local.env
 | `DSV41_DP` / `DSV41_TP` | `4` / `4` | DP4/TP4，共 16 die |
 | `DSV41_HCCL_BUFFSIZE` | `1024` | HCCL 缓冲（MB） |
 | `DSV41_CONTAINER` | `dsv41-v035rc1` | 保留旧容器以便回滚 |
-| `DSV41_KV_POOL_GIB` | `128` | 全机总量，仅分配一次，按原部署调整 |
+| `DSV41_KV_POOL_GIB` | `256` | 现网 16 GiB × DP4 × TP4，独立 provider 全机仅分配一次 |
 | `DSV41_KV_PROTOCOL` | `device_sdma` | 仅限已确认 HCCS 和 LingQu ≥ 1.5 的节点 |
 | `DSV41_DOCKER_PRIVILEGED` | `1` | `--privileged`；设 0 退回显式 `--device` + 放宽 seccomp（备用，未充分实测） |
 | `DSV41_CLEAN_ALL_VLLM` | `0` | 保持 0：只清理本部署进程 |
@@ -354,8 +354,8 @@ router，以及带这个标记的进程：
 
 ### Memcache DRAM KV offload
 
-- 旧版每 worker 8 或 16 GiB，16 个 worker 对应新版全机 128 或 256 GiB。独立 LocalService 预留总量，worker 提供 0GB，所有配置使用相同上限。默认总量仅为示例。
-- 分配前检查可用内存与 cgroup 上限。预算包含约 206 GiB 共享 Engram、一次池容量及 `DSV41_HOST_RESERVE_GIB`（示例 128 GiB，须根据历史峰值确认）。独立核对 NUMA 大页、共享内存、memlock 和设备 0 余量。
+- 现网旧版每 worker 16 GiB，16 个 worker 对应新版全机 `DSV41_KV_POOL_GIB=256`。删除旧变量 `DSV41_KV_DRAM_GIB_PER_WORKER`。检查配置文件、systemd 和导出变量，早期示例中的显式 `128` 会覆盖新默认值。已有池须按第 9 节先排空并整组停机，再改容量重建。独立 LocalService 分配总量，worker 提供 0GB，所有配置使用相同上限。
+- 现网约 1 TB 主存。分配前检查宿主和 cgroup 可用内存，默认要求约 590 GiB（256 GiB 池 + 约 206 GiB 共享 Engram + 128 GiB 预留）。池已分配后，模型加载前再次检查约 334 GiB。按历史峰值核实 `DSV41_HOST_RESERVE_GIB`。独立核对 NUMA 大页、共享内存、memlock 和设备 0 余量。
 - 先核实 HDK、固件、HCCS、LingQu ≥ 1.5。缺少必要条件时停止切换。禁用池须先停止旧组，再显式配置 `DSV41_KV_OFFLOAD=0` 和 `DSV41_ALLOW_REDUCED_PROFILE=1`。
 - 容器名后缀为 `-mmc-meta` 与 `-mmc-provider`。5100、6100、8100 只监听本机。用 `bash scripts/container.sh pool-health` 核对身份、启动时间、配置和 DRAM 容量。探针执行临时键写入与回读。
 - 运行中丢失提供者时，watchdog 停止服务后重建整组，最多尝试两次。流量入口需另设健康检查。不得仅重启提供者后让旧 worker 重连。

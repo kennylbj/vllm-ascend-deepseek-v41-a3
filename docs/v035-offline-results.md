@@ -22,10 +22,16 @@ Tests used disposable container layers under ARM64 emulation with pulls and exte
 | Cache and launch | Permission checks rejected unsafe modes and symlinks before sourcing. A separate image probe exercised a wrong UID and the systemd environment file check with a simulated invocation ID. Tests rejected invalid router modes and unacknowledged reduced profiles. Mock launches verified secret-free arguments and the middleware environment, extra-option rejection, config-dependent cache IDs, pool mismatch on replay change and low-memory refusal with or without a pool. The real image memory check rejected the available 14.4 GiB against ~334 GiB for Engram plus reserve alone. Confirmed synthetic 16-worker log coverage, stale-launch refusal, direct requests to every rank and edited retrieval answers. |
 | Cutover scripts | [Loopback fixture](../tests/ut/cutover_http.py) simulated the supervisor, router and four ranks. With replay off and on, `make resume` kept the drain with an unavailable supervisor, then reopened on healthy probes with an acknowledged pool-off profile. Synthetic pool metrics and token sequences exercised ten long requests per mode and rejected 128 reused tokens out of 70,000. The fixture runs in `make image-test`. |
 | Benchmarks | All three scripts completed a controlled loopback workload with delayed DP4 counter publication. Checked missing series, duplicates, reset rejection, per-rank reports, weighted acceptance and generated tokens per step. These fixtures measure accounting only. |
-| Memcache | Isolated release validator accepted zero worker DRAM and rejected 8, 16 and 128 GB. The image's real MetaService started on loopback, reported zero DRAM and failed the positive-capacity check as expected. Provider lifecycle tests used doubles. |
+| Memcache | Isolated release validator accepted zero worker DRAM and rejected 8, 16, 128 and 256 GB. The image's real MetaService started on loopback, reported zero DRAM and failed the positive-capacity check as expected. Provider lifecycle tests used doubles. |
 | Checkpoint | Compared published SHA-256 records for the [90-file pin](../scripts/x0ken0-1214.sha256). Checked config, quantization description and index with 83 indexed shards, four mtpq shards, 46,080 W4A8 main expert projections and 1,152 W4A8 draft expert projections. Header tests used small fixtures. The full assembled production weights were unavailable. |
 
 The first full Linux run exposed a timing race. A mock stream could finish during the 50 ms allowed for a stats read. The test now pauses the mock producer at both boundaries until the client observes the counters. All original accounting assertions remain. Testing also caught mutation of nested context while the stock encoder sorted tool messages. The compatibility patch copies the context before sorting.
+
+### Production capacity update
+
+After changing the default to 256 GiB per node, all 17 KV tests passed again on the host and in the pinned image. The image checks also passed for patch installation, release validation, loopback MetaService and cutover with replay off and on. These were targeted reruns of the checks above.
+
+The 256 GiB pool, shared Engram and 128 GiB reserve required about 590 GiB available. The local image correctly refused allocation with only 14.6 GiB available. Simulated checks accepted 591 GiB and rejected 589 GiB or a 512 GiB cgroup limit. Verify the actual provider allocation on the A3 host.
 
 ## Limits and required checks
 

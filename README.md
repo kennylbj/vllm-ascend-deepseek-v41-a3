@@ -144,6 +144,7 @@ curl --noproxy '*' http://127.0.0.1:8021/v1/chat/completions \
 ## 重要提示
 
 - **凭据文件** 在写入密钥前检查 `config/dsv41.local.env`、`config/dsv41.env` 及 systemd 的 `/etc/dsv41.env`。已存在的文件须归服务用户所有，权限为 `0600` 或 `0400`，禁止软链接。
+- **KV 容量** 现网原有 16 个 worker，每个 16 GiB。升级时删除 `DSV41_KV_DRAM_GIB_PER_WORKER`，使用全机 `DSV41_KV_POOL_GIB=256`。分配前需约 590 GiB 可用主存。
 - **Docker 运维** 修改参数前关闭入口、停止托管，使用旧配置执行 `make drain-stop`。按[恢复流程](docs/offline-deployment.md#更新服务参数)重新启动并执行 `make resume`。改为内置均衡或禁用池还需 `DSV41_ALLOW_REDUCED_PROFILE=1`。
 
 - **鉴权** 通过 `DSV41_API_KEY` 配置强随机密钥。Docker 对外服务拒绝空值与示例密钥。服务进程通过环境读取，限制宿主、Docker 和配置文件访问。

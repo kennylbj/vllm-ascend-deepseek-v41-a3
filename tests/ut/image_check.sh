@@ -28,7 +28,8 @@ source scripts/common.sh
 source scripts/kv_offload.sh
 dsv41_kv_meta_config > /tmp/meta.conf
 dsv41_kv_local_config > /tmp/client.conf
-dsv41_kv_local_config 128 > /tmp/provider.conf
+test "$DSV41_KV_POOL_GIB" = 256
+dsv41_kv_local_config "$DSV41_KV_POOL_GIB" > /tmp/provider.conf
 python3 - <<'PY'
 import ast, json, os, re, subprocess
 from pathlib import Path
@@ -72,7 +73,7 @@ tree.body = [node for node in tree.body if (
 exec(compile(tree, str(src), "exec"))
 os.environ["MMC_LOCAL_CONFIG_PATH"] = "/tmp/client.conf"
 validate_standalone_memcache_worker_config()
-for n in (8, 16, 128):
+for n in (8, 16, 128, 256):
     os.environ["MMC_LOCAL_CONFIG_PATH"] = "/tmp/provider.conf"
     Path("/tmp/provider.conf").write_text(Path("/tmp/client.conf").read_text().replace(
         "local_service.dram.size = 0GB", f"local_service.dram.size = {n}GB"))
@@ -81,7 +82,7 @@ for n in (8, 16, 128):
     except ValueError:
         continue
     raise AssertionError(n)
-print("release validator accepted worker, rejected 8/16/128 GB")
+print("release validator accepted worker, rejected 8/16/128/256 GB")
 PY
 MMC_META_CONFIG_PATH=/tmp/meta.conf python3 -c 'from memcache_hybrid import MetaService; MetaService.main()' &
 pid=$!
@@ -92,7 +93,7 @@ for i in {1..60}; do
 done
 kill -0 "$pid"
 dsv41_kv_capacity 0
-if dsv41_kv_capacity 128; then exit 1; fi
+if dsv41_kv_capacity "$DSV41_KV_POOL_GIB"; then exit 1; fi
 echo 'Loopback MetaService passed'
 
 python3 -m tests.ut.cutover_http
