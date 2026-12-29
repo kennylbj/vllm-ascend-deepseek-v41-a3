@@ -14,6 +14,51 @@ from stream_metrics import counters, interval
 
 
 class UpgradeTests(unittest.TestCase):
+    @staticmethod
+    def engram_shard(root, filename, entries):
+        # Only the active projections appear in the index for engram_extra.
+        data = {"layers.1.engram.q_weight": {"dtype": "I8", "shape": [1], "data_offsets": [0, 1]}}
+        end = 1
+        for name, shape, dtype in entries:
+            size = shape[0] * shape[1] * (4 if dtype == "F32" else 1)
+            data[name] = {"dtype": dtype, "shape": shape, "data_offsets": [end, end + size]}
+            end += size
+        encoded = json.dumps(data).encode()
+        path = Path(root) / filename
+        path.write_bytes(len(encoded).to_bytes(8, "little") + encoded + bytes(end))
+        return path
+
+    def test_engram_extra_accepts_only_the_four_unindexed_placeholders(self):
+        keys = {"layers.1.engram.q_weight"}
+        entries = [("layers.{}.engram.embed.{}".format(layer, field), [1, 1], dtype)
+                   for layer in (1, 14) for field, dtype in (("scale", "F32"), ("weight", "I8"))]
+        with tempfile.TemporaryDirectory() as root:
+            path = self.engram_shard(root, "engram_extra.safetensors", entries)
+            checkpoint.header(path, keys)
+            for name, _, _ in entries:
+                with self.subTest(indexed=name), self.assertRaisesRegex(ValueError, name):
+                    checkpoint.header(path, keys | {name})
+            with self.assertRaises(ValueError):
+                checkpoint.header(path, None)
+            with self.assertRaisesRegex(ValueError, "incomplete shard"):
+                checkpoint.header(path, keys | {"layers.14.engram.q_weight"})
+
+    def test_engram_placeholders_reject_drift_and_other_shards(self):
+        keys = {"layers.1.engram.q_weight"}
+        name = "layers.1.engram.embed.scale"
+        with tempfile.TemporaryDirectory() as root:
+            for filename, shape, dtype in (
+                ("engram_extra.safetensors", [1, 2], "F32"),
+                ("engram_extra.safetensors", [1, 1], "I8"),
+                ("layers_1_engram_embed.scale.safetensors", [1, 1], "F32"),
+            ):
+                with self.subTest(file=filename, shape=shape, dtype=dtype):
+                    path = self.engram_shard(root, filename, [(name, shape, dtype)])
+                    with self.assertRaises(ValueError) as error:
+                        checkpoint.header(path, keys)
+                    self.assertIn(filename, str(error.exception))
+                    self.assertIn(name, str(error.exception))
+
     def test_header_rejects_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fixture.safetensors"

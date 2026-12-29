@@ -69,7 +69,16 @@ def header(path, keys):
             field = name.rsplit(".", 1)[1]
             width, dtype = {"scale": (8, "F32"), "weight": (256, "I8")}[field]
             rows = {"1": 384006168, "14": 384016682}[name.split(".")[1]]
-            require(t["shape"] == [rows, width] and t["dtype"] == dtype, name)
+            # The 1214 release includes four unindexed 1x1 stubs in engram_extra.
+            # Only the separate, indexed engram_int8 shards hold the embeddings.
+            stub = (path.name == "engram_extra.safetensors"
+                    and keys is not None and name not in keys
+                    and name in {"layers.1.engram.embed.scale", "layers.1.engram.embed.weight",
+                                 "layers.14.engram.embed.scale", "layers.14.engram.embed.weight"})
+            shape = [1, 1] if stub else [rows, width]
+            require(t["shape"] == shape and t["dtype"] == dtype,
+                    "{}: {} expected {} {}, got {} {}".format(
+                        path.name, name, shape, dtype, t["shape"], t["dtype"]))
         if name.startswith(("layers.", "mtp.")) and name.endswith(
                 (".attn.wkv.weight", ".attn.wq_a.weight", ".attn.wq_b.weight")):
             require(t["dtype"] == "I8", name)

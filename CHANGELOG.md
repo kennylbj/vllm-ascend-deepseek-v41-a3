@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Atlas A3 v0.35.0rc1
 
+- Accept the four unindexed 1×1 Engram placeholders in x0ken0's `engram_extra.safetensors`. Keep the full embedding checks and SHA-256 verification. Report the shard, tensor, expected shape and dtype on mismatch.
+
 - Default the standalone KV pool to 256 GiB per node to preserve the production 16 GiB × 16 worker allocation. Keep 128 GiB of host reserve.
 
 - Close the router if drain or pool invalidation fails. Preserve the KV pool when Docker cannot confirm worker shutdown.
