@@ -18,7 +18,7 @@
 - **只清理自己的进程**：服务进程带有 `DSV41_PROC_TAG`，watchdog 重启、`STOP=1`、
   `kill_vllm.sh` 都只处理本部署，不会误杀同机其它 vLLM / NPU 任务。
 - **生产级启动参数**：DP4/TP4、HCCL 1024 MB、DSpark K=5、FULL_DECODE_ONLY
-  37 个 ACL graph 桶、目标 360448 上下文（上机验收时核对 KV 容量）、prefix caching、
+  37 个 ACL graph 桶、目标 425984 上下文（上机验收时核对 KV 容量）、prefix caching、
   `prompt_tokens_details`、Engram CPU offload。
 - **少量正确性补丁**：Memcache 查询异常处理、V4.1 prompt 编码安全等，应用记录可校验。
 - **前缀/ KV 感知路由**：external LB 模式下 DP0–DP3 各自监听独立端口，router 消费
@@ -54,7 +54,7 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 38.7 GiB。16384 批次下激活峰值约 8.2 GiB，KV cache 约 6.7 GiB
 （**1,268,538 tokens / DP rank**，1M 上下文并发 1.21×）；8192 批次约为
 9.7 GiB / 2.09M tokens。32768 在 1M 上下文下放不进 55 GiB 预算。以上显存数据均为
-`--max-model-len 1048576` 下实测（默认值现为 360448，未重新采集）。测量方法与
+`--max-model-len 1048576` 下实测（默认值现为 425984，未重新采集）。测量方法与
 取舍见 [`docs/performance.md`](docs/performance.md)。
 
 ## 软硬件基线
@@ -71,7 +71,7 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 | torch / torch_npu | 2.13.0+cpu / 2.13.0.post1+dev20261216 |
 | transformers | 5.19.0 |
 | 权重 | `x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，W4A8，约 490 GiB / 83 个索引分片 |
-| 上下文 | 默认 360,448 tokens（`DSV41_MAX_MODEL_LEN`，可调至 1,048,576） |
+| 上下文 | 默认 425,984 tokens（`DSV41_MAX_MODEL_LEN`，可调至 1,048,576） |
 | 服务名 | `dsv41`（必须与客户端 `model` 一致） |
 
 ## 目录结构
@@ -146,7 +146,7 @@ curl --noproxy '*' http://127.0.0.1:8021/v1/chat/completions \
 ## 重要提示
 
 - **凭据文件** 在写入密钥前检查 `config/dsv41.local.env`、`config/dsv41.env` 及 systemd 的 `/etc/dsv41.env`。已存在的文件须归服务用户所有，权限为 `0600` 或 `0400`，禁止软链接。
-- **KV 容量** 现网原有 16 个 worker，每个 16 GiB。升级时删除 `DSV41_KV_DRAM_GIB_PER_WORKER`，使用全机 `DSV41_KV_POOL_GIB=256`。分配前需约 590 GiB 可用主存。
+- **KV 容量** 现网原有 16 个 worker，每个 16 GiB。升级时删除 `DSV41_KV_DRAM_GIB_PER_WORKER`，使用全机 `DSV41_KV_POOL_GIB=256`。默认预留 64 GiB 主存（`DSV41_HOST_RESERVE_GIB`），分配前需约 526 GiB 可用主存。
 - **Docker 运维** 修改参数前关闭入口、停止托管，使用旧配置执行 `make drain-stop`。按[恢复流程](docs/offline-deployment.md#更新服务参数)重新启动并执行 `make resume`。改为内置均衡或禁用池还需 `DSV41_ALLOW_REDUCED_PROFILE=1`。
 
 - **鉴权** 通过 `DSV41_API_KEY` 配置强随机密钥。Docker 对外服务拒绝空值与示例密钥。服务进程通过环境读取，限制宿主、Docker 和配置文件访问。

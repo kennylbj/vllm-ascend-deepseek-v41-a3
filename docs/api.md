@@ -200,7 +200,7 @@ keepalive 代理以复用长连接；这是纯客户端优化，不属于服务�
 
 ## 6. 限制
 
-- 最大上下文：默认 360,448 tokens（`DSV41_MAX_MODEL_LEN`；模型本身支持到 1,048,576，
+- 最大上下文：默认 425,984 tokens（`DSV41_MAX_MODEL_LEN`；模型本身支持到 1,048,576，
   取决于 `--max-model-len` 与 KV cache，调整即一次冷启动）；
 - 并发上限：`--max-num-seqs 32`，超出会排队；
 - 单请求输出长度受 `max_tokens` 与上下文剩余空间限制；

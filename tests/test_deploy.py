@@ -91,6 +91,7 @@ DSV41_MODEL=/data/weights
 DSV41_API_KEY='fake private key'
 DSV41_PID_DIR=/run/dsv41
 DSV41_MAX_MODEL_LEN=425984
+DSV41_HOST_RESERVE_GIB=128
 DSV41_STATE_DIR=/data/a3-v035rc1
 """)
         env = {k: v for k, v in os.environ.items() if not k.startswith("DSV41_")}
@@ -99,6 +100,8 @@ DSV41_STATE_DIR=/data/a3-v035rc1
             deploy.initialize(old)
             new = deploy.Service(self.new.root)
             self.assertEqual(old.env["API_KEY"], new.env["API_KEY"])
+            self.assertEqual(new.env["HOST_RESERVE_GIB"], "64")
+            self.assertEqual(deploy.config(old.root)["HOST_RESERVE_GIB"], "128")
             self.assertNotEqual(old.pointer, new.pointer)
             before = old.script("serve", "print-args", capture=True)
             after = new.script("serve", "print-args", capture=True)

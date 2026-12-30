@@ -84,7 +84,8 @@ def initialize(old):
     if dest.exists() or (ROOT / "config/dsv41.env").exists():
         return
     base = old.env["STATE_DIR"] + "-perf"
-    updates = dict(BOUNDED_MC2="1", CONTAINER=old.env["CONTAINER"] + "-perf", STATE_DIR=base, MODEL=old.env["MODEL"],
+    updates = dict(BOUNDED_MC2="1", HOST_RESERVE_GIB="64", CONTAINER=old.env["CONTAINER"] + "-perf",
+                   STATE_DIR=base, MODEL=old.env["MODEL"],
                    RESULTS=base + "/logs", LOG_DIR=base + "/logs", PID_DIR=old.env["PID_DIR"] + "-perf",
                    INSTANCE_ID=old.env["INSTANCE_ID"] + "-perf")
     files = [old.root / "config" / name for name in ("dsv41.env", "dsv41.local.env")]

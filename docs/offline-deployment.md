@@ -120,7 +120,7 @@ vi config/dsv41.local.env
 | `DSV41_STATE_DIR` | `/data/dsv41-v035rc1` | 容器 `/root/.cache`（编译缓存）与 `/root/ascend`（CANN 日志）落在这里 |
 | `DSV41_RESULTS` / `DSV41_LOG_DIR` | `/data/dsv41-v035rc1/logs` | 服务 / router / watchdog 日志 |
 | `DSV41_PID_DIR` | `/run/dsv41` | **必须是专用目录，不能是 `/tmp`** |
-| `DSV41_MAX_MODEL_LEN` | `360448` | 默认上下文长度，见第 10 节 |
+| `DSV41_MAX_MODEL_LEN` | `425984` | 默认上下文长度，见第 10 节 |
 | `DSV41_GPU_MEM_UTIL` | `0.92` | 每个 die 需要的空闲 HBM 占比 |
 | `DSV41_LB_MODE` | `external` | 仅允许 `external` 或 `internal`，拼写错误或显式空值会终止启动 |
 | `DSV41_ALLOW_REDUCED_PROFILE` | `0` | Docker 使用内部路由或禁用池时必须另设 `1`。此时验收会跳过跨 rank 测试，不能据此确认生产配置 |
@@ -129,6 +129,7 @@ vi config/dsv41.local.env
 | `DSV41_HCCL_BUFFSIZE` | `1024` | HCCL 缓冲（MB） |
 | `DSV41_CONTAINER` | `dsv41-v035rc1` | 保留旧容器以便回滚 |
 | `DSV41_KV_POOL_GIB` | `256` | 现网 16 GiB × DP4 × TP4，独立 provider 全机仅分配一次 |
+| `DSV41_HOST_RESERVE_GIB` | `64` | KV 池和共享 Engram 之外，为模型加载、运行时和系统保留的主存余量 |
 | `DSV41_KV_PROTOCOL` | `device_sdma` | 仅限已确认 HCCS 和 LingQu ≥ 1.5 的节点 |
 | `DSV41_DOCKER_PRIVILEGED` | `1` | `--privileged`；设 0 退回显式 `--device` + 放宽 seccomp（备用，未充分实测） |
 | `DSV41_CLEAN_ALL_VLLM` | `0` | 保持 0：只清理本部署进程 |
@@ -238,7 +239,7 @@ bash scripts/serve.sh run
 | 就绪 | — | `Application startup complete.` |
 
 日志同时写入 `/data/dsv41-v035rc1/logs/serve_*.log`。启动参数回显里应能看到
-`max_len=360448 prompt_tokens_details=1`、`offline=1`、`runtime=docker`。
+`max_len=425984 prompt_tokens_details=1`、`offline=1`、`runtime=docker`。
 
 两条已知无害警告（`causal_conv1d_update` / `vllm._deepselect_C`）见
 [`troubleshooting.md`](troubleshooting.md) 第 5 节。
@@ -342,22 +343,21 @@ router，以及带这个标记的进程：
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--max-model-len` | **360448** | `DSV41_MAX_MODEL_LEN`（= 2816 × 128，与 `--block-size 128` 对齐）。比 1M 更宽松的 KV 预算；改动会进入编译缓存 key，**首次启动需要冷启动**。切换窗口保持当前长度。 |
+| `--max-model-len` | **425984** | `DSV41_MAX_MODEL_LEN`（= 3328 × 128，与 `--block-size 128` 对齐）。比 1M 更宽松的 KV 预算；改动会进入编译缓存 key，**首次启动需要冷启动**。切换窗口保持当前长度。 |
 | `--enable-prompt-tokens-details` | **on** | `DSV41_ENABLE_PROMPT_TOKENS_DETAILS=1`；响应 `usage.prompt_tokens_details.cached_tokens`。流式请求需 `stream_options.include_usage`。 |
 | 离线环境变量 | on | `DSV41_OFFLINE=1`：`HF_HUB_OFFLINE`、`TRANSFORMERS_OFFLINE`、`HF_DATASETS_OFFLINE`、`VLLM_NO_USAGE_STATS`、`DO_NOT_TRACK`，避免启动时探测外网超时 |
 | 其余 | 同 [`deployment.md`](deployment.md) 第 6 节 | DP4/TP4、V2 runner、DSpark K=5、FULL_DECODE_ONLY 37 桶、prefix caching、Engram CPU offload、`--block-size 128` 等 |
 
-文档里的吞吐 / 显存实测数据都是在 1M 上下文下采集的；360448 下未重新采集，实际 KV 容量
-默认 `DSV41_SWA_BOUNDED_REPLAY=0`。如另行验收 `1`，须先关闭入口、排空、停止托管和服务，在旧配置下 `make container-down`，再切换设置、`make container-up` 并按升级方案执行全部检查。回退同理。禁止仅重启 router。启用时 router 按 128 token 扣减可复用前缀估计。
+历史吞吐和显存数据使用 1M 上下文。425984 下的实际 KV 容量以启动日志为准。自行调整长度时建议取 128 的整数倍（与 block size 对齐）。
 
-以启动日志为准。自行调整长度时建议取 128 的整数倍（与 block size 对齐）。
+默认 `DSV41_SWA_BOUNDED_REPLAY=0`。如另行验收 `1`，须先关闭入口、排空、停止托管和服务，在旧配置下 `make container-down`，再切换设置、`make container-up` 并按升级方案执行全部检查。回退同理。禁止仅重启 router。启用时 router 按 128 token 扣减可复用前缀估计。
 
 ---
 
 ### Memcache DRAM KV offload
 
 - 现网旧版每 worker 16 GiB，16 个 worker 对应新版全机 `DSV41_KV_POOL_GIB=256`。删除旧变量 `DSV41_KV_DRAM_GIB_PER_WORKER`。检查配置文件、systemd 和导出变量，早期示例中的显式 `128` 会覆盖新默认值。已有池须按第 9 节先排空并整组停机，再改容量重建。独立 LocalService 分配总量，worker 提供 0GB，所有配置使用相同上限。
-- 现网约 1 TB 主存。分配前检查宿主和 cgroup 可用内存，默认要求约 590 GiB（256 GiB 池 + 约 206 GiB 共享 Engram + 128 GiB 预留）。池已分配后，模型加载前再次检查约 334 GiB。按历史峰值核实 `DSV41_HOST_RESERVE_GIB`。独立核对 NUMA 大页、共享内存、memlock 和设备 0 余量。
+- 现网约 1 TB 主存。分配前检查宿主和 cgroup 可用内存，默认要求约 526 GiB（256 GiB 池 + 约 206 GiB 共享 Engram + 64 GiB 预留）。池已分配后，模型加载前再次检查约 270 GiB。按历史峰值核实 `DSV41_HOST_RESERVE_GIB`。独立核对 NUMA 大页、共享内存、memlock 和设备 0 余量。
 - 先核实 HDK、固件、HCCS、LingQu ≥ 1.5。缺少必要条件时停止切换。禁用池须先停止旧组，再显式配置 `DSV41_KV_OFFLOAD=0` 和 `DSV41_ALLOW_REDUCED_PROFILE=1`。
 - 容器名后缀为 `-mmc-meta` 与 `-mmc-provider`。5100、6100、8100 只监听本机。用 `bash scripts/container.sh pool-health` 核对身份、启动时间、配置和 DRAM 容量。探针执行临时键写入与回读。
 - 运行中丢失提供者时，watchdog 停止服务后重建整组，最多尝试两次。流量入口需另设健康检查。不得仅重启提供者后让旧 worker 重连。
@@ -386,7 +386,7 @@ bash scripts/container.sh status
 | `Free memory on device … less than desired …` | 这些 die 的 HBM 被其它进程占用 | 停掉占用者，或调低 `DSV41_GPU_MEM_UTIL` |
 | `Address already in use` | 8020–8025 / 5557–5560 被占用 | 释放端口或改端口配置 |
 | 启动阶段长时间无输出、疑似访问外网 | 离线变量没生效 | 日志里确认 `offline=1`；`DSV41_OFFLINE=1` |
-| 启动报 `max_model_len` / block 相关错误 | 长度超出 KV 预算或未与 block 对齐 | 确认长度是 128 的整数倍（默认 360448 = 2816 × 128），容量不足时回滚 |
+| 启动报 `max_model_len` / block 相关错误 | 长度超出 KV 预算或未与 block 对齐 | 确认长度是 128 的整数倍（默认 425984 = 3328 × 128），容量不足时回滚 |
 | `serve.sh` 报 `容器 dsv41-v035rc1 未运行` | 容器停了 | `bash scripts/container.sh up` |
 | 改了挂载没生效 | 容器参数创建时固化 | `bash scripts/container.sh recreate` |
 | watchdog 反复重启 | 服务确定性启动失败 | `watchdog.sh stop` 后 `serve.sh run` 看完整错误 |

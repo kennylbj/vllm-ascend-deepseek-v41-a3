@@ -8,7 +8,7 @@
 #   * DP4 / TP4 on one 8-card A3 node (16 dies), expert parallel
 #   * DSpark speculative decoding (K=5)
 #   * FULL_DECODE_ONLY ACL graph with 6N-sized buckets
-#   * 360448-token context (DSV41_MAX_MODEL_LEN), prefix caching with sparse
+#   * 425984-token context (DSV41_MAX_MODEL_LEN), prefix caching with sparse
 #     sliding-window checkpoints (DSV41_PREFIX_CACHE_RETENTION_INTERVAL=4096),
 #     engram CPU offload / DP shared memory, prompt_tokens_details in usage
 #   * Bearer-token authentication via VLLM_API_KEY
@@ -32,7 +32,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$SELF_DIR/kv_offload.sh"
 
 # ---- tunables (override via environment or config/*.env) --------------------
-: "${DSV41_MAX_MODEL_LEN:=360448}"                # 2816 x 128 (block-aligned)
+: "${DSV41_MAX_MODEL_LEN:=425984}"                # 3328 x 128 (block-aligned)
 : "${DSV41_MAX_NUM_BATCHED_TOKENS:=4096}"        # DP+EP lockstep: smaller prefill chunk = shorter decode stall
 : "${DSV41_MAX_NUM_SEQS:=32}"
 : "${DSV41_GPU_MEM_UTIL:=0.92}"

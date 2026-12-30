@@ -20,8 +20,8 @@ DP2/TP8、Model Runner V2、DSpark K=5、FULL_DECODE_ONLY、1M 上下文上限�
 > `DSV41_MAX_NUM_BATCHED_TOKENS=16384`。改默认的依据见第 7 节（生产日志：DP lockstep 下
 > 大 prefill 分块拖慢两个 rank 的 decode）。
 
-> **默认上下文已改为 360448**（`DSV41_MAX_MODEL_LEN`）。本文所有吞吐与显存/KV
-> 数据都是在 `--max-model-len 1048576` 下实测的；360448 下 KV 预算更宽松（可容纳更多
+> **默认上下文已改为 425984**（`DSV41_MAX_MODEL_LEN`）。本文所有吞吐与显存/KV
+> 数据都是在 `--max-model-len 1048576` 下实测的；425984 下 KV 预算更宽松（可容纳更多
 > 并发长请求），但**没有重新采集**，换算前请以启动日志里的
 > `Free memory on device` / KV cache 行为准。
 
@@ -155,7 +155,7 @@ python3 scripts/bench_dual.py --prefixes 2 --dp 2 --prompt-repeat 11 --max-token
 
 ### 上下文长度
 
-`--max-model-len` 直接决定 KV cache 上限。**默认 360448**；下面的容量数字是在 1M
+`--max-model-len` 直接决定 KV cache 上限。**默认 425984**；下面的容量数字是在 1M
 + 16384 批次下的实测值：每 die KV ≈6.7 GiB（1,268,538 tokens/DP rank）；8192 批次时
 约 9.7 GiB（2,091,049 tokens/DP rank）。缩短上下文可以换取更多并发余量，但会进入编译
 缓存 key（改了就冷启动）：

@@ -80,7 +80,7 @@ echo 'memcache_total_capacity_bytes{medium="dram"}' "$n"
         provider = (self.conf / "mmc-local-standalone.conf").read_text()
         self.assertIn("local_service.dram.size = 256GB", provider)
         self.assertIn("local_service.max.dram.size = 256GB", provider)
-        self.assertIn("host_capacity.py 256 128", self.calls.read_text())
+        self.assertIn("host_capacity.py 256 64", self.calls.read_text())
         self.assertIn("mmc-local-standalone.conf", self.provider.read_text())
         self.assertEqual(self.calls.read_text().count("run -d --pull=never"), 3)
         self.assert_ok(self.container("down", DSV41_KV_OFFLOAD="0"))
@@ -230,7 +230,7 @@ exit 0
         for state in ("0", "1"):
             rejected = run(command[:2], dict(env, MOCK_LOW_MEMORY="1", DSV41_KV_OFFLOAD=state))
             self.assertNotEqual(rejected.returncode, 0)
-            self.assertEqual((self.base / "budget").read_text().strip(), "0 128")
+            self.assertEqual((self.base / "budget").read_text().strip(), "0 64")
             self.assertFalse((self.base / "worker").exists())
         self.assert_ok(run(command[:2], env))
         deadline = time.monotonic() + 5
@@ -241,6 +241,7 @@ exit 0
         self.assert_ok(result)
         self.assertNotIn("secret-no-print", result.stdout)
         args = result.stdout.splitlines()
+        self.assertEqual(args[args.index("--max-model-len") + 1], "425984")
         self.assertIn("--no-swa-bounded-replay", args)
         self.assertEqual(args[args.index("--prefix-cache-retention-interval") + 1], "4096")
         config = json.loads(args[args.index("--kv-transfer-config") + 1])

@@ -31,6 +31,8 @@ The first full Linux run exposed a timing race. A mock stream could finish durin
 
 After changing the default to 256 GiB per node, all 17 KV tests passed again on the host and in the pinned image. The image checks also passed for patch installation, release validation, loopback MetaService and cutover with replay off and on. These were targeted reruns of the checks above.
 
+These measurements used the previous 128 GiB reserve. For the current 64 GiB default, see the [deployment guide](offline-deployment.md).
+
 The 256 GiB pool, shared Engram and 128 GiB reserve required about 590 GiB available. The local image correctly refused allocation with only 14.6 GiB available. Simulated checks accepted 591 GiB and rejected 589 GiB or a 512 GiB cgroup limit. Verify the actual provider allocation on the A3 host.
 
 ## Limits and required checks
