@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for scripts/analyze_serve_log.py on a synthetic two-engine log.
+"""Tests for scripts/tools/analyze_serve_log.py on a synthetic two-engine log.
 
 The log has 30 healthy windows followed by 30 stalled ones, so every statistic
 has a known answer. Pure standard library.
@@ -15,7 +15,7 @@ import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "scripts" / "tools"))
 
 import analyze_serve_log as asl  # noqa: E402
 

@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from safetensors import safe_open
 from safetensors.numpy import save_file
-from scripts import draft_audit
+from scripts.lib import draft_audit
 
 vllm = Path("/vllm-workspace/vllm/vllm")
 ascend = draft_audit.MODELS.parent

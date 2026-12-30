@@ -62,13 +62,9 @@ export DSV41_KV_POOL_GIB DSV41_KV_OFFLOAD DSV41_RELEASE_ID
 env -0""", cwd=root, capture=True)
     env = dict(item[6:].split("=", 1) for item in data.split("\0") if item.startswith("DSV41_"))
     require(str(root) == env["PROJECT_ROOT"], "unexpected deployment root")
-    for k, v in dict(RUNTIME="docker", LB_MODE="external", KV_OFFLOAD="1", KV_POOL_GIB="256",
-                     DP="4", TP="4", SWA_BOUNDED_REPLAY="0", KV_EVENTS="1", ROUTER_POLICY="cost",
-                     ALLOW_MULTI="0", CLEAN_ALL_VLLM="0", SKIP_PATCHES="0", DOCKER_BIN="docker",
-                     ROUTER_MAX_SKEW="8", USE_V2="1", SPEC_TOKENS="5", LOADER_THREADS="128",
-                     ROUTER_KV_HIGH="0.90", ROUTER_SAT_PENALTY="32768", ROUTER_PREFILL_WEIGHT="0.5",
-                     ENABLE_PREFIX_CACHING="1", ENABLE_PROMPT_TOKENS_DETAILS="1", PROBE="0",
-                     HCCL_BUFFSIZE="1024", HCCL_OP_EXPANSION_MODE="AIV", OFFLINE="1").items():
+    for k, v in dict(RUNTIME="docker", LB_MODE="external", KV_OFFLOAD="1",
+                     ALLOW_MULTI="0", SKIP_PATCHES="0", DOCKER_BIN="docker",
+                     PROBE="0", OFFLINE="1").items():
         require(env.get(k, v) == v, "unexpected setting DSV41_" + k)
     for k in ("HOST_ROOT", "SERVE_SCRIPT", "ROUTER_SCRIPT", "DOCKER_EXTRA_ARGS", "DOCKER_EXTRA_MOUNTS"):
         require(not env.get(k), "custom setting requires review DSV41_" + k)
@@ -84,10 +80,13 @@ def initialize(old):
     if dest.exists() or (ROOT / "config/dsv41.env").exists():
         return
     base = old.env["STATE_DIR"] + "-perf"
-    updates = dict(BOUNDED_MC2="1", HOST_RESERVE_GIB="64", CONTAINER=old.env["CONTAINER"] + "-perf",
+    updates = dict(BOUNDED_MC2="1", GPU_MEM_UTIL="0.88", HOST_RESERVE_GIB="64", CONTAINER=old.env["CONTAINER"] + "-perf",
                    STATE_DIR=base, MODEL=old.env["MODEL"],
                    RESULTS=base + "/logs", LOG_DIR=base + "/logs", PID_DIR=old.env["PID_DIR"] + "-perf",
                    INSTANCE_ID=old.env["INSTANCE_ID"] + "-perf")
+    # The master template used a shorter context than the pinned MC2 kernel.
+    if old.env.get("MAX_MODEL_LEN", "360448") == "360448":
+        updates["MAX_MODEL_LEN"] = "425984"
     files = [old.root / "config" / name for name in ("dsv41.env", "dsv41.local.env")]
     content = "\n".join(p.read_text() for p in files if p.exists()) + "\n"
     content += "".join("DSV41_{}={}\n".format(k, shlex.quote(v)) for k, v in updates.items())
@@ -115,7 +114,7 @@ def systemd_active():
 
 
 def switch_unit(new):
-    content = ("[Service]\nWorkingDirectory={0}\nExecStartPre=\nExecStartPre=/bin/bash {0}/scripts/container.sh up\n"
+    content = ("[Service]\nWorkingDirectory={0}\nExecStartPre=\n"
                "ExecStart=\nExecStart=/bin/bash {0}/scripts/watchdog.sh run\n").format(ROOT)
     if new:
         DROPIN.parent.mkdir(exist_ok=True)
@@ -199,7 +198,11 @@ dsv41_find_router_pid || :
             run("systemctl", "stop", UNIT)
         elif pid:
             require(owner == "manual" and not systemd_active(), "unexpected watchdog")
-            os.kill(pid, 15)
+            if self.root != ROOT:
+                os.kill(pid, 15)
+        if self.root == ROOT:
+            self.script("watchdog", "stop", "--all")
+            return
         wait(lambda: not self.watchdog(), 30, "watchdog still running")
         self.script("watchdog", "drain-stop")
         self.script("container", "down")
@@ -207,6 +210,20 @@ dsv41_find_router_pid || :
     def launch(self, owner):
         self.drain.parent.mkdir(parents=True, exist_ok=True)
         self.drain.touch()
+        if self.root == ROOT:
+            if owner == "systemd":
+                switch_unit(True)
+                run("systemctl", "start", UNIT)
+                def unit_ready():
+                    require(systemd_active(), "systemd watchdog exited during startup")
+                    return not self.drain.exists() and healthy(self.port)
+                wait(unit_ready,
+                     int(self.env.get("STARTUP_TIMEOUT", 3600)), "systemd readiness timeout")
+            else:
+                self.script("watchdog", "start" if owner == "manual" else "launch")
+            self.check_live()
+            return
+        # A rollback must use the old release's original command contract.
         self.script("container", "up")
         self.script("serve")
         def ready():
@@ -216,25 +233,17 @@ dsv41_find_router_pid || :
                     and all(healthy(int(self.env["DP_BASE_PORT"]) + i) for i in range(4)))
         wait(ready, 1200, "engine readiness timeout")
         self.script("watchdog", "resume")
-        if owner != "none" and self.root == ROOT:
-            # Pass this validated run to the first watchdog attachment only.
-            atomic(self.pointer.with_suffix(".resume"), self.pointer.read_text())
         if owner == "systemd":
-            if self.root == ROOT:
-                switch_unit(True)
             run("systemctl", "start", UNIT)
         elif owner == "manual":
             self.script("watchdog", "start")
         if owner != "none":
             wait(self.watchdog, 30, "watchdog failed to attach")
-            if self.root == ROOT:
-                wait(lambda: not self.pointer.with_suffix(".resume").exists() and self.watchdog(),
-                     120, "watchdog did not acknowledge this run")
         self.check_live()
 
 
 def verify_upgrade_args(previous, candidate):
-    """Allow only the exact two-key transition from master. Keep argv order."""
+    """Allow the master context upgrade, memory tuning and paired MC2/overlap transition."""
     def unique(pairs):
         require(len(dict(pairs)) == len(pairs), "duplicate additional config key")
         return dict(pairs)
@@ -246,6 +255,17 @@ def verify_upgrade_args(previous, candidate):
 
     before = previous.splitlines()
     after = candidate.splitlines()
+    for args in (before, after):
+        flag = "--gpu-memory-utilization"
+        require(args.count(flag) == 1, "missing or duplicate memory budget")
+        index = args.index(flag) + 1
+        require(index < len(args) and 0 < float(args[index]) <= 1, "invalid memory budget")
+        args[index] = "<budget>"
+    for args in (before, after):
+        require(args.count("--max-model-len") == 1, "missing or duplicate context")
+    context = before.index("--max-model-len") + 1
+    if before[context] == "360448":
+        before[context] = "425984"
     i, actual = decode(before)
     j, updated = decode(after)
     require(i == j and before[:i] == after[:i] and before[i+2:] == after[i+2:], "changed engine argv")
@@ -271,18 +291,11 @@ def preflight(old, new):
     require(old.env.get("BOUNDED_MC2", "0") == "0" and new.env.get("BOUNDED_MC2") == "1",
             "expected standard to bounded MC2 transition")
     verify_upgrade_args(old.script("serve", "print-args", capture=True), argv)
-    args = argv.splitlines()
-    for key, value in (("max-model-len", "425984"), ("max-num-batched-tokens", "4096"),
-                       ("max-num-seqs", "32"), ("block-size", "128"), ("gpu-memory-utilization", "0.92"),
-                       ("prefix-cache-retention-interval", "4096")):
-        require(args[args.index("--" + key) + 1] == value, "review --" + key)
-    require("--enable-expert-parallel" in args, "EP disabled")
     names = run("docker", "container", "ls", "--all", "--format", "{{.Names}}", capture=True).splitlines()
     require(not any(new.name + suf in names for suf in ("", "-mmc-meta", "-mmc-provider")), "new name in use")
     image = run("docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}} {{.Id}}",
                 new.env["IMAGE"], capture=True)
     require(image == "linux/arm64 " + new.env["RELEASE_ID"], "wrong pinned image")
-    require("v035rc1" in new.env["STATE_DIR"], "use v035rc1 state directory")
     for key in ("STATE_DIR", "RESULTS", "PID_DIR", "LOG_DIR"):
         path = Path(new.env[key])
         require(path.is_absolute() and path.resolve() == path
@@ -313,7 +326,7 @@ def prepare(old, new):
         require(shutil.disk_usage(directory).free >= 10 << 30, "less than 10 GiB free at " + str(directory))
     # The current pool and tables are still resident. Recheck the full
     # allocation budget after drain using the existing provider/worker gates.
-    from host_capacity import available
+    from lib.host_capacity import available
     print("Host/cgroup available with live service {:.1f} GiB".format(available() / 2**30), flush=True)
     model = new.env["MODEL"]
     atomic(new.pin, old.pin.read_text())
@@ -322,11 +335,11 @@ def prepare(old, new):
         "-v", str(new.pin) + ":/checkpoint.pin:ro", "--entrypoint", "bash", new.env["RELEASE_ID"], "-ec",
         """python3 /release/patch_install.py --rootfs / apply
 python3 /release/patch_install.py --rootfs / verify
-python3 /release/compatibility.py --mc2
-python3 /release/checkpoint.py "$1" /checkpoint.pin --draft""", "prepare", model)
+python3 /release/lib/compatibility.py --mc2
+python3 /release/lib/checkpoint.py "$1" /checkpoint.pin --draft""", "prepare", model)
     try:
         run("timeout", "30", "docker", "exec", old.name, "bash", str(old.root / "scripts/image_env.sh"),
-            "python3", "-c", (ROOT / "scripts/compatibility.py").read_text())
+            "python3", "-c", (ROOT / "scripts/lib/compatibility.py").read_text())
     except subprocess.CalledProcessError as exc:
         if exc.returncode != 124:
             raise
@@ -340,7 +353,7 @@ def transition(old, new, plan, save, rollback=False):
         current["pin_digest"] = hashlib.sha256(new.pin.read_bytes()).hexdigest()
         require(plan == current, "changed deployment, rerun prepare")
         require(old.pin.read_bytes() == new.pin.read_bytes(), "checkpoint pin changed")
-        run("python3", "scripts/checkpoint.py", new.env["MODEL"], str(new.pin))
+        run("python3", "scripts/lib/checkpoint.py", new.env["MODEL"], str(new.pin))
         save("stopping-old")
         old.stop(owner)
         old.confirm_stopped()

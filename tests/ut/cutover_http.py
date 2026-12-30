@@ -104,7 +104,7 @@ if __name__ == "__main__":
                            for i in range(4) for j in range(4))
             (base / ("serve_" + run + ".log")).write_text(log)
             for pool in ("0", "1"):
-                env.update(DSV41_KV_OFFLOAD=pool, DSV41_ALLOW_REDUCED_PROFILE=str(1 - int(pool)))
+                env.update(DSV41_BOUNDED_MC2="0", DSV41_KV_OFFLOAD=pool, DSV41_ALLOW_REDUCED_PROFILE=str(1 - int(pool)))
                 if pool == "1" and not replay:
                     env.update(DSV41_BOUNDED_MC2="1", DSV41_MAX_MODEL_LEN="425984")
                     log += "".join(f"DSV41_MC2 dp={i} tp={j} limit=192 fused=24,8 alltoall=24 kv_bytes=30 graph_bytes=1\n"
@@ -126,11 +126,11 @@ if __name__ == "__main__":
                     assert not drain.exists()
                 else:
                     # Exercise HTTP acceptance without requiring the Docker socket.
-                    invoke(["python3", "scripts/acceptance.py"])
+                    invoke(["python3", "scripts/tools/acceptance.py"])
                     assert counts == [5, 5], counts
                     if not replay:
                         original.clear()
                         counts = [0, 0]
                         tiny_hit = True
-                        invoke(["python3", "scripts/acceptance.py"], "local reused 128 tokens")
+                        invoke(["python3", "scripts/tools/acceptance.py"], "local reused 128 tokens")
             print("Loopback resume and cache acceptance passed, replay =", replay)

@@ -32,7 +32,7 @@ Dependencies (host Python):
     aiohttp, pyzmq, msgspec
 
 Usage:
-    python3 scripts/prefix_router.py \
+    python3 scripts/lib/prefix_router.py \
         --listen 8021 \
         --upstream http://127.0.0.1:8022 \
         --upstream http://127.0.0.1:8023 \

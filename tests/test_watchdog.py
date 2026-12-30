@@ -16,7 +16,7 @@ class WatchdogTests(unittest.TestCase):
             env = clean_env(DSV41_RUNTIME="docker", DSV41_LB_MODE="external",
                             DSV41_PID_DIR=tmp, DSV41_LOG_DIR=tmp, DSV41_RESULTS=tmp)
             # Set $0 to a distinct path so sourcing does not dispatch a command.
-            result = run(["bash", "-c", '. "$1"\n' + body, "fixture",
+            result = run(["bash", "-c", '. "$1"\ntimeout() { shift 3; "$@"; }\n' + body, "fixture",
                           str(ROOT / "scripts/watchdog.sh")], env)
             return result
 
@@ -48,6 +48,57 @@ exit "$rc"
             result = self.simulate("fail=" + fail + "\n" + body)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual(result.stdout.splitlines(), calls)
+
+    def test_wait_reports_child_failure(self):
+        result = self.simulate("""
+watchdog_matches() { return 1; }
+wait_ready 99999999
+""")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("watchdog.log", result.stderr)
+
+    def test_silent_start_ignores_previous_oom_and_stays_drained(self):
+        result = self.simulate("""
+check_endpoint_owners() { :; }
+dsv41_find_serve_pid() { echo 123; }
+dsv41_cleanup_residual() { :; }
+is_healthy() { return 0; }
+ranks_ready() { return 1; }
+bash() { :; }
+sleep() { SECONDS=$((SECONDS + $1)); }
+DSV41_STARTUP_TIMEOUT=5
+DSV41_STARTUP_FAIL_FAST=1
+DSV41_STARTUP_POLL=2
+run=dsv41rc1-20261230_141014-123
+echo "$run old" > "$RUN_FILE"
+echo 'NPU out of memory' > "$DSV41_RESULTS/serve_$run.log"
+if start_service; then exit 12; fi
+test -f "$DSV41_DRAIN_FILE"
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No startup progress", result.stderr)
+        self.assertIn("timeout in imports", result.stderr)
+        self.assertNotIn("out of memory", result.stderr)
+
+    def test_worker_oom_ends_startup_with_live_supervisor(self):
+        result = self.simulate("""
+check_endpoint_owners() { :; }
+dsv41_find_serve_pid() { echo 123; }
+dsv41_cleanup_residual() { :; }
+is_healthy() { return 1; }
+ranks_ready() { return 1; }
+sleep() { exit 12; }
+bash() {
+  if [ "$1" = "$SERVE_SCRIPT" ]; then
+    run=dsv41rc1-20261230_141014-123
+    echo "$run key" > "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run"
+    echo 'torch.OutOfMemoryError: NPU out of memory' > "$DSV41_RESULTS/serve_$run.log"
+  fi
+}
+start_service
+""")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("NPU out of memory", result.stderr)
 
     def test_stop_all_honours_ownership_and_lock(self):
         body = """
@@ -81,8 +132,9 @@ stop_service
 check_endpoint_owners() { return 0; }
 dsv41_find_router_pid() { echo 123; }
 probe_ok() { test -f "$DSV41_DRAIN_FILE" || exit 12; echo drained; }
-stop_router() { echo router; }
+dsv41_stop_router() { echo router; }
 dsv41_find_serve_pid() { echo 987; }
+dsv41_owned_pid() { :; }
 kill() { echo "signal $1"; return 1; }
 dsv41_cleanup_residual() { echo cleanup; }
 stop_service
@@ -101,7 +153,7 @@ ranks_ready() { return 0; }
 probe_ok() { return 0; }
 is_healthy() { [ ! -e "$DSV41_DRAIN_FILE" ]; }
 bash() {
-  if [ "$2" = up ]; then return 0; fi
+  if [ "${2:-up}" = up ]; then return 0; fi
   [ "$2" = runtime-check ] && [ -e "$DSV41_DRAIN_FILE" ] || exit 11
   return "$probe_status"
 }
@@ -121,9 +173,9 @@ pool_healthy() { return 1; }
 sleep() { :; }
 touch() { echo barrier; test "$failure" = rm; }
 rm() { echo invalidate; test "$failure" = touch; }
-stop_router() { echo closed; }
+dsv41_stop_router() { echo closed; }
 stop_service() { exit 12; }
-run_loop
+monitor
 """)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual(result.stdout.splitlines(), ["barrier", "invalidate", "closed"])
@@ -149,15 +201,19 @@ resume_service && test ! -e "$DSV41_DRAIN_FILE"
 
     def test_docker_restart_cannot_replace_owner(self):
         result = self.simulate("""
+preflight() { :; }
+systemctl() { return 0; }
 cmd_stop() { exit 12; }
 cmd_start() { exit 13; }
 cmd_restart
 """)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("drain-stop", result.stderr)
+        self.assertIn("dsv41-container.service", result.stderr)
 
     def test_attach_rejects_stale_engine(self):
         result = self.simulate("""
+check_endpoint_owners() { :; }
+dsv41_find_serve_pid() { echo 987; }
 pool_healthy() { return 0; }
 is_healthy() { return 0; }
 bash() { [ "$2" = runtime-check ] || exit 11; return 1; }
@@ -188,7 +244,7 @@ pool_healthy() { return 1; }
 sleep() { :; }
 start_service() { echo start; return 1; }
 """
-        failed = self.simulate(common + "run_loop")
+        failed = self.simulate(common + "monitor")
         self.assertEqual(failed.returncode, 1)
         self.assertEqual(failed.stdout.count("start"), 2)
         self.assertIn("exhausted", failed.stderr)
@@ -205,25 +261,21 @@ sleep() {
     SECONDS=$((SECONDS+601))
   fi
 }
-run_loop
+monitor
 """)
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertEqual(recovered.stdout.count("start"), 3)
 
-    def test_receipt_only_for_verified_launch(self):
-        body = """
-pool_healthy() { return 0; }
-ranks_ready() { return 0; }
+    def test_attach_requires_successful_runtime_check(self):
+        result = self.simulate("""
+check_endpoint_owners() { :; }
+dsv41_find_serve_pid() { echo 987; }
 is_healthy() { return 0; }
-bash() { [ "$2" = fingerprint ] || exit 11; echo current; }
-sleep() { test ! -e "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.resume" || exit 12; exit 0; }
-echo 'run current' > "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.run"
-echo "run $key" > "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.resume"
+bash() { test "$2" = runtime-check && echo validated; }
+monitor() { echo monitoring; }
 run_loop
-"""
-        for key, code in (("current", 0), ("previous", 1)):
-            result = self.simulate("key=" + key + "\n" + body)
-            self.assertEqual(result.returncode, code, result.stderr)
+""")
+        self.assertEqual(result.stdout.splitlines(), ["validated", "monitoring"])
 
 
 class DockerPresetTests(unittest.TestCase):
@@ -244,6 +296,41 @@ class DockerPresetTests(unittest.TestCase):
     def watchdog(self, *args):
         return run(["bash", str(self.scripts / "watchdog.sh"), *args], self.env)
 
+    def test_exported_memory_and_private_config_precedence(self):
+        base = self.config.with_name("dsv41.env")
+        base.write_text("DSV41_GPU_MEM_UTIL=0.92\nDSV41_BOUNDED_MC2=0\n")
+        base.chmod(0o600)
+        self.env.update(DSV41_GPU_MEM_UTIL="0.89", DSV41_API_KEY="unusual '$ key")
+        result = run(["bash", "-eu", "-c", """
+. scripts/common.sh
+echo "$DSV41_GPU_MEM_UTIL $DSV41_GPU_MEM_UTIL_SOURCE $DSV41_BOUNDED_MC2 $DSV41_BOUNDED_MC2_SOURCE"
+echo "$DSV41_API_KEY"
+"""], self.env, cwd=self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["0.89 environment 1 dsv41.local.env", self.env["DSV41_API_KEY"]])
+
+    def test_mc2_accepts_independent_cache_and_router_tuning(self):
+        self.env.update(DSV41_GPU_MEM_UTIL="0.89", DSV41_KV_POOL_GIB="192",
+                        DSV41_ROUTER_MAX_SKEW="6", DSV41_PREFIX_CACHE_RETENTION_INTERVAL="2048")
+        result = run(["bash", str(self.scripts / "serve.sh"), "print-args"], self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = result.stdout.splitlines()
+        self.assertEqual(args[args.index("--gpu-memory-utilization") + 1], "0.89")
+        self.assertEqual(args[args.index("--prefix-cache-retention-interval") + 1], "2048")
+
+    def test_mc2_memory_budget_from_local_config(self):
+        preset = self.config.read_text()
+        for value in ("0.88", "0.89", "0.92"):
+            with self.subTest(utilization=value):
+                self.config.write_text(preset + "\nDSV41_GPU_MEM_UTIL=" + value + "\n")
+                result = run(["bash", str(self.scripts / "serve.sh"), "print-args"], self.env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.splitlines()
+                self.assertEqual(args[args.index("--gpu-memory-utilization") + 1], value)
+                extra = json.loads(args[args.index("--additional-config") + 1])
+                self.assertEqual(extra["enable_fused_mc2"], 1)
+                self.assertFalse(extra["multistream_overlap_shared_expert"])
+
     def test_template_and_preflight_without_deploy(self):
         result = run(["bash", "-ec", """
 . scripts/common.sh
@@ -258,6 +345,7 @@ bash scripts/serve.sh print-args
                          "/data/dsv41-v035rc1-perf/logs /data/dsv41-v035rc1-perf/logs")
         self.assertEqual(profile, "64 256 device_sdma cost 1")
         self.assertEqual(args[args.index("--max-model-len") + 1], "425984")
+        self.assertEqual(args[args.index("--gpu-memory-utilization") + 1], "0.88")
         extra = json.loads(args[args.index("--additional-config") + 1])
         self.assertEqual(extra["enable_fused_mc2"], 1)
         self.assertFalse(extra["multistream_overlap_shared_expert"])
@@ -309,8 +397,20 @@ test "$1" = runtime-check && test -f "$DSV41_DRAIN_FILE" && echo checked >> "$DS
                 self.fail((self.root / "watchdog.log").read_text())
             self.assertIn("已在运行", self.watchdog("start").stdout)
             self.assertIn("HTTP 200", self.watchdog("status").stdout)
+            shutil.copy2(ROOT / "Makefile", self.root)
+            restart = run(["make", "restart"], self.env, cwd=self.root)
+            self.assertEqual(restart.returncode, 0, restart.stderr)
+            self.assertIn("ready", restart.stdout)
         finally:
             result = self.watchdog("stop", "--all")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(drain.exists())
-        self.assertEqual(events.read_text().splitlines(), ["up", "serve", "checked", "down"])
+        self.assertEqual(events.read_text().splitlines(), ["up", "serve", "checked", "down"] * 2)
+        self.assertEqual(self.watchdog("stop", "--all").returncode, 0)
+        for command in ("exit 45", "sleep 30"):
+            self.env["DSV41_STARTUP_TIMEOUT"] = "5"
+            (self.scripts / "serve.sh").write_text('if [ "$1" = print-args ]; then exit 0; fi\n' + command)
+            result = self.watchdog("start")
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("failed-launcher", (self.root / "dsv41-perf.status").read_text())
+            self.assertTrue(drain.exists())

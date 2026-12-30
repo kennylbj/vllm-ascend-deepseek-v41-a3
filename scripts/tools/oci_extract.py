@@ -18,7 +18,7 @@ This script:
   * writes provenance metadata to ``<target>/.dsv41-image``.
 
 Usage:
-    python3 scripts/oci_extract.py \
+    python3 scripts/tools/oci_extract.py \
         --registry quay.nju.edu.cn --repo ascend/vllm-ascend \
         --tag v0.35.0rc1-a3 --target /cache/dsv41-v035rc1-rootfs
 

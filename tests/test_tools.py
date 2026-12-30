@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/patch_utils.py and scripts/oci_extract.py.
+"""Unit tests for scripts/tools/oci_extract.py.
 
 Run:
     python3 -m unittest discover -s tests -v
@@ -16,56 +16,9 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "scripts" / "tools"))
 
 import oci_extract  # noqa: E402
-import patch_utils  # noqa: E402
-
-
-class PatchUtilsTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = pathlib.Path(self.tmp.name)
-        self.patch = self.root / "test.patch"
-        self.patch.write_text(
-            "diff --git a/mod.py b/mod.py\n"
-            "--- a/mod.py\n"
-            "+++ b/mod.py\n"
-            "@@ -1,1 +1,2 @@\n"
-            "+_GATE = os.environ.get(\"VLLM_ASCEND_V41_TEST\", \"0\") == \"1\"\n"
-            "+_HELPER = \"distinctive_patch_marker_line\"\n",
-            encoding="utf-8",
-        )
-        self.target = self.root / "mod.py"
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
-    def test_not_applied(self) -> None:
-        self.target.write_text("pass\n", encoding="utf-8")
-        self.assertEqual(patch_utils.content_state(str(self.root), str(self.patch)), "not_applied")
-
-    def test_applied_with_pinned_gate_default(self) -> None:
-        # The apply script rewrites the default from 0 to 1 after patching.
-        self.target.write_text(
-            "_GATE = os.environ.get(\"VLLM_ASCEND_V41_TEST\", \"1\") == \"1\"\n"
-            "_HELPER = \"distinctive_patch_marker_line\"\n",
-            encoding="utf-8",
-        )
-        self.assertEqual(patch_utils.content_state(str(self.root), str(self.patch)), "applied")
-
-    def test_partial(self) -> None:
-        multi = self.root / "multi.patch"
-        multi.write_text(
-            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n"
-            "+MARKER_A = \"unique marker alpha\"\n"
-            "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1,2 @@\n"
-            "+MARKER_B = \"unique marker beta\"\n",
-            encoding="utf-8",
-        )
-        (self.root / "a.py").write_text("MARKER_A = \"unique marker alpha\"\n", encoding="utf-8")
-        (self.root / "b.py").write_text("pass\n", encoding="utf-8")
-        self.assertEqual(patch_utils.content_state(str(self.root), str(multi)), "partial")
 
 
 class OciExtractTest(unittest.TestCase):

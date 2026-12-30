@@ -23,7 +23,7 @@ git -C /vllm-workspace/vllm-ascend diff --exit-code --quiet -- vllm_ascend
 cp /tmp/original "$target"
 patches apply
 patches verify
-python3 scripts/compatibility.py --mc2
+python3 scripts/lib/compatibility.py --mc2
 python3 -m tests.ut.dsa_builders
 python3 -m tests.ut.bounded_mc2
 python3 -m tests.ut.runtime_evidence

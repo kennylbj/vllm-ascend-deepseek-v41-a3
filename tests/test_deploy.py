@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
 import compile_cache
 import deploy
 
@@ -52,6 +53,16 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(self.events, ["stop old", "stop new", "launch old"])
         self.assertEqual(self.stages[-1], "restored")
 
+    def test_candidate_rollback_uses_scoped_controller_after_unit_failure(self):
+        candidate = object.__new__(deploy.Service)
+        candidate.root = deploy.ROOT
+        candidate.watchdog = Mock(return_value=None)
+        candidate.check_processes = Mock()
+        candidate.script = Mock()
+        with patch.object(deploy, "systemd_active", return_value=False):
+            candidate.stop("systemd")
+        candidate.script.assert_called_once_with("watchdog", "stop", "--all")
+
     def test_unknown_owner_or_shutdown_aborts(self):
         self.old.stop.side_effect = RuntimeError("drain")
         with self.assertRaisesRegex(RuntimeError, "drain"):
@@ -90,8 +101,12 @@ DSV41_LB_MODE=external
 DSV41_MODEL=/data/weights
 DSV41_API_KEY='fake private key'
 DSV41_PID_DIR=/run/dsv41
-DSV41_MAX_MODEL_LEN=425984
+DSV41_MAX_MODEL_LEN=360448
+DSV41_KV_POOL_GIB=192
+DSV41_ROUTER_MAX_SKEW=6
 DSV41_HOST_RESERVE_GIB=128
+DSV41_BOUNDED_MC2=0
+DSV41_GPU_MEM_UTIL=0.92
 DSV41_STATE_DIR=/data/a3-v035rc1
 """)
         env = {k: v for k, v in os.environ.items() if not k.startswith("DSV41_")}
@@ -100,15 +115,20 @@ DSV41_STATE_DIR=/data/a3-v035rc1
             deploy.initialize(old)
             new = deploy.Service(self.new.root)
             self.assertEqual(old.env["API_KEY"], new.env["API_KEY"])
+            self.assertEqual(new.env["GPU_MEM_UTIL"], "0.88")
             self.assertEqual(new.env["HOST_RESERVE_GIB"], "64")
             self.assertEqual(deploy.config(old.root)["HOST_RESERVE_GIB"], "128")
             self.assertNotEqual(old.pointer, new.pointer)
             before = old.script("serve", "print-args", capture=True)
             after = new.script("serve", "print-args", capture=True)
             deploy.verify_upgrade_args(before, after)
+            deploy.verify_upgrade_args(before.replace("360448", "425984"), after)
+            self.assertIn("425984", after)
+            self.assertEqual(new.env["KV_POOL_GIB"], "192")
             self.assertNotEqual(old.script("serve", "fingerprint", capture=True),
                                 new.script("serve", "fingerprint", capture=True))
-            for drift in (before, after.replace("425984", "150000"),
+            deploy.verify_upgrade_args(before, after.replace("0.88", "0.89"))
+            for drift in (before, after + "\n--gpu-memory-utilization\n0.89", after.replace("425984", "150000"),
                           after.replace('"enable_fused_mc2":1', '"enable_fused_mc2":true'),
                           after.replace('"enable_cpu_binding":true', '"enable_cpu_binding":1'),
                           after.replace('"enable_cpu_binding":true', '"enable_cpu_binding":true,"enable_cpu_binding":true'),
@@ -170,7 +190,7 @@ DSV41_STATE_DIR=/data/a3-v035rc1
             self.events.append((name,) + args)
             if name == "serve":
                 Path(env["SERVE_PID_FILE"]).write_text("23456")
-            if args == ("resume",):
+            if args == ("start",):
                 raise RuntimeError("failed admission")
         with patch.object(service, "script", side_effect=command), patch.object(deploy, "healthy", return_value=True), \
              patch.object(deploy.Path, "exists", return_value=True):
@@ -178,4 +198,4 @@ DSV41_STATE_DIR=/data/a3-v035rc1
                 service.launch("manual")
         self.assertTrue(service.drain.exists())
         self.assertFalse(service.pointer.with_suffix(".resume").exists())
-        self.assertEqual(self.events, [("container", "up"), ("serve",), ("watchdog", "resume")])
+        self.assertEqual(self.events, [("watchdog", "start")])

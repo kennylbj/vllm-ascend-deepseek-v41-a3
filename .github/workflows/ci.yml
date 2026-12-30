@@ -14,31 +14,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Shell syntax
-        run: |
-          for f in scripts/*.sh examples/*.sh; do
-            bash -n "$f"
-          done
-
-      - name: ShellCheck
-        run: |
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S error scripts/*.sh examples/*.sh
-          else
-            echo "shellcheck unavailable, skipping"
-          fi
-
-      - name: Python compile
-        run: python3 -m py_compile scripts/*.py tests/*.py examples/*.py
-
-      - name: Python 3.7 syntax (air-gapped host helper scripts)
-        run: |
-          python3 - <<'PY'
-          import ast, glob
-          for f in glob.glob("scripts/*.py") + glob.glob("tests/*.py") + glob.glob("examples/*.py"):
-              ast.parse(open(f, encoding="utf-8").read(), f, feature_version=(3, 7))
-          print("py3.7 syntax ok")
-          PY
+      - name: Shell and Python compatibility
+        run: make lint
 
       - name: Install test dependencies
         run: pip install -r requirements.txt

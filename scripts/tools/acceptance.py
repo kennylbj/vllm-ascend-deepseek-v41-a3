@@ -93,7 +93,7 @@ MC2 = re.compile(r"DSV41_MC2 dp=(\d+) tp=(\d+) limit=192 fused=24,8 alltoall=24 
 KV_CAPACITY = re.compile(r"EngineCore_DP(\d+).*?NPU KV cache size: ([\d,]+) tokens")
 
 
-def validate_runtime(lines, dp, tp, k, replay, bounded=False):
+def validate_runtime(lines, dp, tp, k, replay, bounded=False, max_model_len=425984):
     workers = set()
     paths, capacity = set(), {}
     loaders = {}
@@ -108,7 +108,7 @@ def validate_runtime(lines, dp, tp, k, replay, bounded=False):
         size = KV_CAPACITY.search(line)
         if bounded and size:
             tokens = int(size[2].replace(",", ""))
-            require(tokens >= 425984, "insufficient KV capacity")
+            require(tokens >= max_model_len, "insufficient KV capacity")
             capacity[int(size[1])] = tokens
         if "Ascend decoder bounded replay is disabled:" in line and replay:
             raise RuntimeError("bounded replay downgraded")
@@ -161,7 +161,7 @@ def runtime_check(env, headers, ranks):
     with log.open(errors="replace") as src:
         validate_runtime(src, int(env["DSV41_DP"]), int(env["DSV41_TP"]),
                          int(env.get("DSV41_SPEC_TOKENS", "5")), env["DSV41_SWA_BOUNDED_REPLAY"] == "1",
-                         env.get("DSV41_BOUNDED_MC2") == "1")
+                         env.get("DSV41_BOUNDED_MC2") == "1", int(env.get("DSV41_MAX_MODEL_LEN", "425984")))
     require(pointer.read_text() == record, "engine restarted during checks")
     print("DSpark FULL dispatch, async scheduling, hybrid cache and SWA mode verified")
 

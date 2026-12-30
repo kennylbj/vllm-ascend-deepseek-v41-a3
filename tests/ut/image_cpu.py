@@ -50,6 +50,7 @@ class ImageTest(unittest.TestCase):
         production = parser.parse_args(effective[1:])
         self.assertEqual(production.additional_config["enable_fused_mc2"], 1)
         self.assertFalse(production.additional_config["multistream_overlap_shared_expert"])
+        self.assertAlmostEqual(production.gpu_memory_utilization, 0.88)
         self.assertEqual(production.max_model_len, 425984)
         self.assertIsNotNone(production.kv_transfer_config)
         for state, replay, bounded in (("0", "0", "0"), ("0", "1", "0"), ("1", "0", "0"),
@@ -100,7 +101,7 @@ class ImageTest(unittest.TestCase):
     def test_event_wire(self):
         import msgspec
         from vllm.distributed.kv_events import BlockStored
-        from scripts.prefix_router import Router, Rank, prefix_digests
+        from scripts.lib.prefix_router import Router, Rank, prefix_digests
         event = BlockStored(block_hashes=[b"1"], parent_block_hash=None,
                             token_ids=[1] * 128, block_size=128, lora_id=None, medium="GPU",
                             lora_name=None, group_idx=0, locality="LOCAL", extra_keys=[None])

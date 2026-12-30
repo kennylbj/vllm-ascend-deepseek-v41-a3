@@ -32,10 +32,8 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$SELF_DIR/kv_offload.sh"
 
 # ---- tunables (override via environment or config/*.env) --------------------
-: "${DSV41_MAX_MODEL_LEN:=425984}"                # 3328 x 128 (block-aligned)
 : "${DSV41_MAX_NUM_BATCHED_TOKENS:=4096}"        # DP+EP lockstep: smaller prefill chunk = shorter decode stall
 : "${DSV41_MAX_NUM_SEQS:=32}"
-: "${DSV41_GPU_MEM_UTIL:=0.92}"
 : "${DSV41_BLOCK_SIZE:=128}"
 : "${DSV41_SPEC_TOKENS:=5}"
 : "${DSV41_USE_V2:=1}"
@@ -48,7 +46,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_OFFLINE:=1}"                         # never reach out to model hubs / usage-stat servers
 : "${DSV41_SAFETENSORS_LOAD_STRATEGY:=lazy}"
 : "${DSV41_LOADER_THREADS:=128}"
-: "${DSV41_ENGINE_READY_TIMEOUT_S:=36000}"
+: "${DSV41_ENGINE_READY_TIMEOUT_S:=${DSV41_STARTUP_TIMEOUT:-3600}}"
 : "${DSV41_HCCL_BUFFSIZE:=${HCCL_BUFFSIZE:-1024}}"
 : "${DSV41_HCCL_OP_EXPANSION_MODE:=AIV}"
 : "${DSV41_TOKENIZER_MODE:=deepseek_v41}"
@@ -62,7 +60,7 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 : "${DSV41_DP_SUPERVISOR_PORT:=$((DSV41_PORT - 1))}"
 : "${DSV41_KV_EVENTS:=1}"
 : "${DSV41_KV_EVENTS_BASE_PORT:=5557}"
-: "${DSV41_ROUTER_SCRIPT:=$SELF_DIR/prefix_router.py}"
+: "${DSV41_ROUTER_SCRIPT:=$SELF_DIR/lib/prefix_router.py}"
 : "${DSV41_ROUTER_LOG:=$DSV41_RESULTS/router.log}"
 : "${DSV41_ROUTER_MAX_SKEW:=8}"
 # cost (default): score ranks in tokens - uncached prompt + queued prefill + KV saturation.
@@ -75,18 +73,6 @@ SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 RUN_ID="dsv41rc1-$(date +%Y%m%d_%H%M%S)-$$"
 LOG_FILE="$DSV41_RESULTS/serve_${RUN_ID}.log"
-
-stop_router() {
-  local pid
-  pid=$(dsv41_find_router_pid || true)
-  if [ -n "$pid" ]; then
-    echo "[serve] 停止 router pid=$pid"
-    kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-    kill -9 "$pid" 2>/dev/null || true
-  fi
-  rm -f "$DSV41_ROUTER_PID_FILE"
-}
 
 start_router() {
   local i
@@ -116,46 +102,13 @@ start_router() {
 }
 
 # ---- stop / status ---------------------------------------------------------
-if [ "${STOP:-0}" = "1" ]; then
-  pid=$(dsv41_find_serve_pid || true)
-  if [ -n "$pid" ]; then
-    echo "[serve] 停止 pid=$pid"
-    kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 30); do
-      kill -0 "$pid" 2>/dev/null || break
-      sleep 2
-    done
-    kill -9 "$pid" 2>/dev/null || true
-  else
-    echo "[serve] 无运行实例"
-  fi
-  stop_router
-  dsv41_cleanup_residual
-  echo "[serve] 已停"
-  exit 0
+if [ "${STOP:-0}" = 1 ]; then
+  unset STOP
+  exec bash "$SELF_DIR/watchdog.sh" drain-stop
 fi
-
-if [ "${STATUS:-0}" = "1" ]; then
-  pid=$(dsv41_find_serve_pid || true)
-  rpid=$(dsv41_find_router_pid || true)
-  if [ -n "$pid" ]; then
-    echo "[serve] vLLM/DP supervisor 运行中 pid=$pid ($(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' '))"
-  else
-    echo "[serve] vLLM 未运行"
-  fi
-  if [ "$DSV41_LB_MODE" = "external" ]; then
-    if [ -n "$rpid" ]; then
-      echo "[serve] router 运行中 pid=$rpid"
-    else
-      echo "[serve] router 未运行"
-    fi
-  fi
-  curl -s --noproxy '*' --max-time 5 "http://127.0.0.1:$DSV41_PORT/health" \
-    -o /dev/null -w "health: HTTP %{http_code}\n" 2>/dev/null || echo "health: 不可达"
-  if [ "$DSV41_RUNTIME" = docker ] && [ "$DSV41_KV_OFFLOAD" = 1 ]; then
-    bash "$SELF_DIR/container.sh" pool-health || dsv41_kv_error "Standalone provider unavailable"
-  fi
-  exit 0
+if [ "${STATUS:-0}" = 1 ]; then
+  unset STATUS
+  exec bash "$SELF_DIR/watchdog.sh" status
 fi
 
 # ---- compose arguments -----------------------------------------------------
@@ -165,12 +118,11 @@ LOADER_JSON=$(printf '{"enable_multithread_load":true,"num_threads":%s}' "$DSV41
 case "$DSV41_BOUNDED_MC2" in
   0) shared_overlap=true ;;
   1)
-    [[ "$DSV41_RUNTIME/$DSV41_LB_MODE/$DSV41_KV_OFFLOAD/$DSV41_KV_POOL_GIB" == docker/external/1/256 &&
-       "$DSV41_DP/$DSV41_TP/$DSV41_ENABLE_EXPERT_PARALLEL/$DSV41_SPEC_TOKENS" == 4/4/1/5 &&
-       "$DSV41_MAX_MODEL_LEN/$DSV41_MAX_NUM_BATCHED_TOKENS/$DSV41_MAX_NUM_SEQS" == 425984/4096/32 &&
-       "$DSV41_BLOCK_SIZE/$DSV41_PREFIX_CACHE_RETENTION_INTERVAL/$DSV41_SWA_BOUNDED_REPLAY" == 128/4096/0 &&
-       "$DSV41_GPU_MEM_UTIL/$DSV41_KV_EVENTS/$DSV41_ENABLE_PREFIX_CACHING" == 0.92/1/1 ]] ||
-      dsv41_kv_error "Bounded MC2 requires the production A3 1214 profile"
+    # Only constraints enforced by the installed A3 routing patch belong here.
+    [[ "$DSV41_RUNTIME" = docker &&
+       "$DSV41_DP/$DSV41_TP/$DSV41_ENABLE_EXPERT_PARALLEL/$DSV41_SPEC_TOKENS" = 4/4/1/5 &&
+       "$DSV41_MAX_MODEL_LEN/$DSV41_MAX_NUM_BATCHED_TOKENS/$DSV41_MAX_NUM_SEQS" = 425984/4096/32 ]] ||
+      dsv41_kv_error "Bounded MC2 requires Docker A3 DP4/TP4/EP, K5, context 425984, batch 4096 and 32 sequences"
     shared_overlap=false ;;
   *) dsv41_kv_error "Invalid DSV41_BOUNDED_MC2" ;;
 esac
@@ -259,7 +211,7 @@ cache_identity() {
   {
     printf '%s\0' "$DSV41_RELEASE_ID" "$DSV41_USE_V2" "$DSV41_HCCL_BUFFSIZE" \
       "$DSV41_HCCL_OP_EXPANSION_MODE" "${effective[@]}"
-    (cd "$SELF_DIR" && export LC_ALL=C && sha256sum x0ken0-1214.sha256 patches/*/series.conf patches/*/*.patch)
+    (cd "$SELF_DIR" && export LC_ALL=C && sha256sum lib/x0ken0-1214.sha256 patches/*/series.conf patches/*/*.patch)
   } | sha256sum | cut -d' ' -f1
 }
 case "${1:-}" in
@@ -313,7 +265,7 @@ if [ "${DSV41_ALLOW_MULTI:-0}" != "1" ] && [ "${ROUTER_RESTART:-0}" != "1" ] && 
   existing=$(dsv41_find_serve_pid || true)
   if [ -n "$existing" ]; then
     echo "[serve] ❌ 端口 $DSV41_PORT 上已有 vLLM 实例 (pid=$existing)" >&2
-    echo "[serve]    先 STOP=1 bash scripts/serve.sh；确实要多实例请设 DSV41_ALLOW_MULTI=1" >&2
+    echo "[serve]    Use make restart" >&2
     exit 1
   fi
   if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | grep -qE ":${DSV41_PORT}([^0-9]|$)"; then
@@ -362,6 +314,7 @@ fi
 # ---- process environment ---------------------------------------------------
 unset NPU_VISIBLE_DEVICES ASCEND_VISIBLE_DEVICES 2>/dev/null || true
 
+export PYTHONUNBUFFERED=1
 export VLLM_ENGINE_READY_TIMEOUT_S="$DSV41_ENGINE_READY_TIMEOUT_S"
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_BUFFSIZE="$DSV41_HCCL_BUFFSIZE"
@@ -382,6 +335,8 @@ fi
 # Tag every process launched below (server, workers, router). Cleanup and
 # kill_vllm.sh only touch tagged processes, never other vLLM/NPU jobs on the node.
 export DSV41_PROC_TAG="$DSV41_INSTANCE_ID"
+# Preserve /proc ownership tags when workers set their process titles.
+export SPT_NOENV=1
 
 # ---- rootfs Python + CANN --------------------------------------------------
 export PYTHONHOME="$PYTHON_HOME_DIR"
@@ -402,9 +357,9 @@ if [ "$DSV41_RUNTIME" = docker ]; then
     dsv41_kv_error "Unexpected CANN/Python path"
   "$PY" "$SELF_DIR/patch_install.py" --rootfs / verify || dsv41_kv_error "补丁校验失败"
   if [ "$DSV41_BOUNDED_MC2" = 1 ]; then
-    "$PY" "$SELF_DIR/compatibility.py" --mc2
+    "$PY" "$SELF_DIR/lib/compatibility.py" --mc2
   fi
-  DSV41_VERIFIED_DRAFT=$("$PY" "$SELF_DIR/checkpoint.py" "$DSV41_MODEL" "$DSV41_RESULTS/x0ken0-1214.pin" --draft)
+  DSV41_VERIFIED_DRAFT=$("$PY" "$SELF_DIR/lib/checkpoint.py" "$DSV41_MODEL" "$DSV41_RESULTS/x0ken0-1214.pin" --draft)
   export DSV41_VERIFIED_DRAFT
   "$PY" - <<'PY'
 from importlib.util import find_spec
@@ -422,7 +377,7 @@ fi
 if [ "${DSV41_PROBE:-0}" = "1" ]; then
   if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
     MMC_LOCAL_CONFIG_PATH="$(dsv41_kv_config_dir)/mmc-local.conf" \
-      timeout -k 10 90 "$PY" "$SELF_DIR/memcache_service.py" probe
+      timeout -k 10 90 "$PY" "$SELF_DIR/lib/memcache_service.py" probe
   fi
   exec "$PY" -c '
 import torch, torch_npu
@@ -466,10 +421,10 @@ fi
 if [ "$DSV41_RUNTIME" = docker ] && [ "${ROUTER_RESTART:-0}" != 1 ]; then
   # A healthy provider has already allocated its pool. Recheck the remaining
   # budget on every load, including worker-only restarts and pool-off launches.
-  "$PY" "$SELF_DIR/host_capacity.py" 0 "$DSV41_HOST_RESERVE_GIB"
+  "$PY" "$SELF_DIR/lib/host_capacity.py" 0 "$DSV41_HOST_RESERVE_GIB"
   cache_id=$(cache_identity)
   compile_id=$(cache_identity compile)
-  cache_dir=$("$PY" "$SELF_DIR/compile_cache.py" "$compile_id")
+  cache_dir=$("$PY" "$SELF_DIR/lib/compile_cache.py" "$compile_id")
   export VLLM_CACHE_ROOT="$cache_dir/vllm"
   export NUMBA_CACHE_DIR="$cache_dir/numba"
   export PYTHONPYCACHEPREFIX="$cache_dir/pycache"
@@ -489,6 +444,7 @@ echo "[serve] model=$DSV41_MODEL tp=$DSV41_TP dp=$DSV41_DP port=$DSV41_PORT serv
 echo "[serve] api-key: $([ -n "$DSV41_API_KEY" ] && echo "已启用" || echo "未启用 (仅限内网)")"
 echo "[serve] DSpark K=$DSV41_SPEC_TOKENS FULL_DECODE_ONLY max_len=$DSV41_MAX_MODEL_LEN prompt_tokens_details=$DSV41_ENABLE_PROMPT_TOKENS_DETAILS"
 echo "[serve] prefix cache: retention_interval=$DSV41_PREFIX_CACHE_RETENTION_INTERVAL swa_bounded_replay=$DSV41_SWA_BOUNDED_REPLAY"
+echo "[serve] fused_mc2=$DSV41_BOUNDED_MC2 ($DSV41_BOUNDED_MC2_SOURCE) gpu_memory_utilization=$DSV41_GPU_MEM_UTIL ($DSV41_GPU_MEM_UTIL_SOURCE)"
 echo "[serve] engram: cpu_offload=true dp_shared_memory=true"
 echo "[serve] 日志：$LOG_FILE"
 
@@ -504,10 +460,13 @@ if [ "${ROUTER_RESTART:-0}" = "1" ]; then
     echo "[serve] ❌ ROUTER_RESTART=1 仅用于 DSV41_LB_MODE=external" >&2
     exit 1
   fi
-  stop_router
+  dsv41_stop_router
   start_router
   exit 0
 fi
+
+# A stable path lets make logs follow a new run even during a restart.
+ln -sfn "$LOG_FILE" "$DSV41_PID_DIR/$DSV41_INSTANCE_ID.serve.log"
 
 filter_serve_log() {
   LC_ALL=C awk '/"GET \/(health|metrics) HTTP\/[0-9.]+" 2[0-9][0-9]([[:space:]]|$)/ {next} {print; fflush()}'
@@ -518,10 +477,10 @@ if [ "${1:-}" = "run" ]; then
   exec > >(filter_serve_log | tee -a "$LOG_FILE") 2>&1
   if [ "$DSV41_LB_MODE" = "external" ]; then
     start_router
-    trap 'stop_router' EXIT INT TERM
+    trap 'dsv41_stop_router' EXIT INT TERM
     "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}"
     rc=$?
-    stop_router
+    dsv41_stop_router
     exit $rc
   fi
   exec "$PY" -m vllm.entrypoints.cli.main "${ARGS[@]}"

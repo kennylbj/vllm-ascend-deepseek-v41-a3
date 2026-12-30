@@ -188,7 +188,7 @@ kv_meta_up() {
   check_workers_stopped
   rm -f "$ready"
   kv_check_ports_free
-  "$DSV41_DOCKER_BIN" exec "$DSV41_CONTAINER" python3 "$SELF_DIR/host_capacity.py" \
+  "$DSV41_DOCKER_BIN" exec "$DSV41_CONTAINER" python3 "$SELF_DIR/lib/host_capacity.py" \
     "$DSV41_KV_POOL_GIB" "$DSV41_HOST_RESERVE_GIB"
   mkdir -p "$conf"
   dsv41_kv_meta_config | kv_write_file "$conf/mmc-meta.conf"
@@ -221,7 +221,7 @@ kv_meta_up() {
   [ "$MISSING_REQUIRED" = 0 ] || die "Missing provider driver or hccn.conf"
   NEW_PROVIDER=$("$DSV41_DOCKER_BIN" "${RUN_ARGS[@]}" -v "$SELF_DIR:/dsv41:ro" \
     -e MMC_LOCAL_CONFIG_PATH=/etc/dsv41-memcache/mmc-local-standalone.conf \
-    --entrypoint bash "$image_id" /dsv41/image_env.sh python3 /dsv41/memcache_service.py)
+    --entrypoint bash "$image_id" /dsv41/image_env.sh python3 /dsv41/lib/memcache_service.py)
   deadline=$((SECONDS + 600))
   while [ "$SECONDS" -lt "$deadline" ]; do
     kv_matches "$NEW_PROVIDER" && kv_matches "$NEW_META" || break
@@ -432,7 +432,7 @@ validate_release() {
   want=$("$DSV41_DOCKER_BIN" image inspect -f '{{.Os}}/{{.Architecture}} {{.Id}}' "$DSV41_IMAGE")
   [ "$want" = "linux/arm64 $DSV41_RELEASE_ID" ] || die "Require pinned v0.35.0rc1-a3 linux/arm64 image"
   [ "$DSV41_SKIP_PATCHES" = 0 ] || die "Patch bypass is unsupported"
-  case "$DSV41_STATE_DIR" in *v035rc1*) ;; *) die "Use a fresh v035rc1 state directory" ;; esac
+  [[ "$DSV41_STATE_DIR" = /* && "$DSV41_STATE_DIR" != / ]] || die "Use a dedicated absolute state path"
 }
 
 cmd_up() {

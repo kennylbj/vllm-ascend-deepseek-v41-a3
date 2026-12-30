@@ -219,6 +219,21 @@ class ScopedCleanupTest(unittest.TestCase):
         self.assertNotIn(str(other_tag.pid), pids)
         self.assertNotIn(str(untagged.pid), pids)
 
+    def test_stale_pid_files_do_not_target_an_embedding_process(self) -> None:
+        sleep = shutil.which("sleep")
+        embedding = self.spawn(sleep, dict(self.env, DSV41_PROC_TAG="other-model"))
+        orphan = self.spawn(sleep, dict(self.env, DSV41_PROC_TAG=self.instance))
+        for name in ("dsv41_router.pid", "dsv41_serve.pid"):
+            pathlib.Path(self.tmp.name, name).write_text(str(embedding.pid))
+        proc = run(["bash", "-ec", """
+source "$1"
+if dsv41_find_serve_pid || dsv41_find_router_pid; then exit 9; fi
+dsv41_cleanup_residual
+""", "_", COMMON_SH], self.env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsNone(embedding.poll())
+        self.assertEqual(orphan.wait(timeout=5), -signal.SIGKILL)
+
     def test_kill_vllm_default_spares_foreign_vllm_workers(self) -> None:
         real_sleep = os.path.realpath(shutil.which("sleep"))
         if os.path.basename(real_sleep) == "busybox":
@@ -241,9 +256,10 @@ class ScopedCleanupTest(unittest.TestCase):
         self.assertIn(str(ours.pid), scoped)
         self.assertNotIn(str(foreign.pid), scoped)
 
-        everything = dry_run("--all")
-        self.assertIn(str(ours.pid), everything)
-        self.assertIn(str(foreign.pid), everything)
+        denied = run(["bash", KILL_SH, "--all", "--dry-run"], self.env)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertNotIn(str(foreign.pid), denied.stdout)
+        self.assertIsNone(foreign.poll())
 
 
 if __name__ == "__main__":

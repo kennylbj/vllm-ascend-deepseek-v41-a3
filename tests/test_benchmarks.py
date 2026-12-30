@@ -7,14 +7,12 @@ import sys
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "tools"))
 import stream_metrics as sm
 
 try:
     from aiohttp import web
-    import bench_2k
-    import bench_8k
-    import bench_dual
+    import bench
 except ImportError:
     web = None
 
@@ -65,10 +63,10 @@ class BenchTests(unittest.TestCase):
             base = "http://127.0.0.1:{}".format(runner.addresses[0][1])
             headers = {"Authorization": "Bearer fixture"}
             try:
-                await bench_dual.run_level(base, "m", list("ABCD"), 10, 4, headers, 1, 4)
+                await bench.run_level(base, "m", list("ABCD"), 10, 4, headers, 1, 4)
                 self.assertCountEqual(seen, list("ABCD"))
-                await bench_2k.run_level(base, "m", "single", 10, 4, headers, 1, 4)
-                await bench_8k.run_level(base, "m", "single", 10, 4, headers, 4)
+                await bench.run_level(base, "m", ["single"], 10, 4, headers, 1, 4)
+                await bench.run_level(base, "m", [bench.LONG_PARAGRAPH], 10, 4, headers, 1, 4)
                 self.assertFalse(pending)
             finally:
                 await runner.cleanup()
@@ -97,7 +95,7 @@ class BenchTests(unittest.TestCase):
                 self.assertGreater(len(payload["prompt"]), 50000)
                 gate.set()
                 return "cold"
-            with patch.object(bench_dual, "one_request", fake):
-                result = await bench_dual.mixed(None, "url", "model", list("ABCD"), 4)
+            with patch.object(bench, "one_request", fake):
+                result = await bench.mixed(None, "url", "model", list("ABCD"), 4)
             self.assertEqual(result, ["warm"] * 4 + ["cold"])
         asyncio.run(go())
