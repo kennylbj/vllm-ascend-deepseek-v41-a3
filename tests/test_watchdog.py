@@ -382,6 +382,9 @@ if [ "$1" = print-args ]; then exit 0; fi
 test "$DSV41_BOUNDED_MC2" = 1 && test -f "$DSV41_DRAIN_FILE" && echo serve >> "$DSV41_RESULTS/events"
 """)
         (self.scripts / "run_check.sh").write_text("""
+if [ /proc/$$/fd/8 -ef "$DSV41_WATCHDOG_PID_FILE.lock" ]; then exit 11; fi
+owner=$(cat "$DSV41_WATCHDOG_PID_FILE")
+[ /proc/"$owner"/fd/8 -ef "$DSV41_WATCHDOG_PID_FILE.lock" ] || exit 12
 test "$1" = runtime-check && test -f "$DSV41_DRAIN_FILE" && echo checked >> "$DSV41_RESULTS/events"
 """)
         events = self.root / "events"
@@ -395,7 +398,20 @@ test "$1" = runtime-check && test -f "$DSV41_DRAIN_FILE" && echo checked >> "$DS
                 time.sleep(0.2)
             else:
                 self.fail((self.root / "watchdog.log").read_text())
+            # A stale PID and the /proc fallback must both reject a different
+            # instance running from the same checkout.
+            other = self.root / "other"
+            other.mkdir()
+            pidfile = self.root / "dsv41_watchdog.pid"
+            pid = pidfile.read_text()
+            (other / pidfile.name).write_text(pid)
+            foreign = dict(self.env, DSV41_PID_DIR=str(other), DSV41_INSTANCE_ID="other", DSV41_PORT="38391")
+            stopped = run(["bash", str(self.scripts / "watchdog.sh"), "stop"], foreign)
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            self.assertEqual(pidfile.read_text(), pid)
+            pidfile.unlink()
             self.assertIn("已在运行", self.watchdog("start").stdout)
+            self.assertEqual(pidfile.read_text(), pid)
             self.assertIn("HTTP 200", self.watchdog("status").stdout)
             shutil.copy2(ROOT / "Makefile", self.root)
             restart = run(["make", "restart"], self.env, cwd=self.root)

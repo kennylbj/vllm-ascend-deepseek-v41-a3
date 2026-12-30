@@ -39,6 +39,16 @@ LONG_PARAGRAPH = (
 )
 
 
+def report_steps(before, after, results):
+    summary = report(before, after)
+    if summary is None:
+        raise RuntimeError("No draft tokens observed in benchmark")
+    rate, tokens_per_step = summary
+    steps = max(1, statistics.median(r["tokens"] for r in results) - 1) / tokens_per_step
+    step_ms = statistics.median(r["decode"] for r in results) * 1000 / steps
+    print(f"acceptance={rate:.1%} tokens/step={tokens_per_step:.2f} step={step_ms:.1f} ms")
+
+
 async def run_level(base_url, model, prompts, max_tokens, concurrency, headers, repeats, dp):
     url = base_url.rstrip("/") + "/v1/completions"
     connector = aiohttp.TCPConnector(limit=concurrency + 4)
@@ -60,13 +70,7 @@ async def run_level(base_url, model, prompts, max_tokens, concurrency, headers, 
             results = await asyncio.gather(*[one_request(session, url, p) for p in payloads])
             wall = time.perf_counter() - started
             after = await stable_snapshot(session, base_url, dp, before, len(results))
-            summary = report(before, after)
-            if summary is None:
-                raise RuntimeError("No draft tokens observed in benchmark")
-            rate, tokens_per_step = summary
-            steps = max(1, statistics.median(r["tokens"] for r in results) - 1) / tokens_per_step
-            step_ms = statistics.median(r["decode"] for r in results) * 1000 / steps
-            print(f"acceptance={rate:.1%} tokens/step={tokens_per_step:.2f} step={step_ms:.1f} ms")
+            report_steps(before, after, results)
             print("cached prompt tokens", sum(r["cached"] for r in results))
             ok = results
             total = sum(r["tokens"] for r in ok)
@@ -152,13 +156,7 @@ async def main():
             before = await stable_snapshot(session, args.base_url, 4)
             results = await mixed(session, url, args.model, prompts)
             after = await stable_snapshot(session, args.base_url, 4, before, len(results))
-            summary = report(before, after)
-            if summary is None:
-                raise RuntimeError("No draft tokens observed in benchmark")
-            rate, tokens_per_step = summary
-            steps = max(1, statistics.median(r["tokens"] for r in results) - 1) / tokens_per_step
-            step_ms = statistics.median(r["decode"] for r in results) * 1000 / steps
-            print(f"acceptance={rate:.1%} tokens/step={tokens_per_step:.2f} step={step_ms:.1f} ms")
+            report_steps(before, after, results)
             print("mixed median stream tok/s", statistics.median(r["decode_tps"] for r in results[:-1]),
                   "cold TTFT s", results[-1]["ttft"], "cold cached tokens", results[-1]["cached"])
             return

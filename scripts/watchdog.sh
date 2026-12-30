@@ -12,12 +12,18 @@ unset deadline
 # Bound external startup calls, including docker exec and the decode check.
 # Outside startup use normal command timeouts.
 run_script() {
+  local -a command=(bash "$@")
   if [ -n "${deadline:-}" ]; then
     local left=$((deadline - SECONDS))
     (( left > 0 )) || return 124
-    timeout -k 5 "$left" bash "$@"
+    command=(timeout -k 5 "$left" "${command[@]}")
+  fi
+  # Redirect only the external command. Redirecting the shell function would
+  # hide the monitor's own lock descriptor from stop during long probes.
+  if [ "$1" = "$SELF_DIR/container.sh" ] && [ "${2:-}" = up ]; then
+    "${command[@]}"
   else
-    bash "$@"
+    "${command[@]}" 8>&-
   fi
 }
 
@@ -115,7 +121,8 @@ watchdog_matches() {
   } < "/proc/$pid/cmdline" 2>/dev/null || return 1
   [[ "${exe##*/}" = bash && "$action" = run ]] || return 1
   [[ "$script" = /* ]] || script="/proc/$pid/cwd/$script"
-  [ "$(readlink -f "$script")" = "$SELF" ]
+  [ "$(readlink -f "$script")" = "$SELF" ] &&
+    [ "/proc/$pid/fd/8" -ef "$DSV41_WATCHDOG_PID_FILE.lock" ]
 }
 
 find_watchdog_pid() {
@@ -174,9 +181,18 @@ startup_snapshot() {
   # Never signal a stalled process or expose its environment in diagnostics.
   timeout -k 1 "$limit" bash -c '
     ps -p "$1" --ppid "$1" -o pid,ppid,etime,stat,pcpu,rss,wchan,comm
-    if [ -r "/proc/$1/stack" ]; then cat "/proc/$1/stack"; fi
+    if [ -d "$2/cache" ]; then
+      df -h "$2/cache"
+      df -i "$2/cache"
+    fi
+    for process in "$1" $(ps --ppid "$1" -o pid=); do
+      if [ -r "/proc/$process/stack" ]; then
+        echo "Kernel stack pid=$process"
+        cat "/proc/$process/stack" 2>/dev/null || :
+      fi
+    done
     if command -v npu-smi >/dev/null; then npu-smi info; fi
-  ' snapshot "$pid" >&2 || :
+  ' snapshot "$pid" "$DSV41_STATE_DIR" 8>&- >&2 || :
 }
 
 start_service() {
@@ -194,7 +210,7 @@ start_service() {
     run_script "$SELF_DIR/container.sh" up >> "$LOG_FILE" 2>&1 || return 1
   fi
   publish launcher || return 1
-  run_script "$SERVE_SCRIPT" 8>&- >> "$LOG_FILE" 2>&1 || {
+  run_script "$SERVE_SCRIPT" >> "$LOG_FILE" 2>&1 || {
     log "Launcher failed or timed out (exit $?). See $LOG_FILE"
     return 1
   }
@@ -342,7 +358,7 @@ run_loop() {
     check_endpoint_owners || return 1
     # Never adopt a stale engine or start a second copy over a loading one.
     if ! is_healthy || { [ "$DSV41_RUNTIME" = docker ] &&
-         ! bash "$SELF_DIR/run_check.sh" runtime-check; }; then
+         ! run_script "$SELF_DIR/run_check.sh" runtime-check; }; then
       log "Existing engine is unhealthy or stale. Use make restart."
       if [ "$DSV41_LB_MODE" = external ]; then drain_router; fi
       return 1
@@ -464,6 +480,9 @@ cmd_start() {
   existing=$(find_watchdog_pid || true)
   if [ -n "$existing" ]; then
     echo "watchdog 已在运行 (pid=$existing)"
+    if [ ! -s "$DSV41_WATCHDOG_PID_FILE" ]; then
+      echo "$existing" > "$DSV41_WATCHDOG_PID_FILE" || return 1
+    fi
     if [ -s "$RUN_FILE" ]; then
       expected=$(bash "$SERVE_SCRIPT" fingerprint) || return 1
       if [ "$(awk '{print $2}' "$RUN_FILE")" != "$expected" ]; then

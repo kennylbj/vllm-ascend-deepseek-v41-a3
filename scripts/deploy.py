@@ -62,6 +62,9 @@ export DSV41_KV_POOL_GIB DSV41_KV_OFFLOAD DSV41_RELEASE_ID
 env -0""", cwd=root, capture=True)
     env = dict(item[6:].split("=", 1) for item in data.split("\0") if item.startswith("DSV41_"))
     require(str(root) == env["PROJECT_ROOT"], "unexpected deployment root")
+    # Legacy drain-stop and rollback still run the previous release's scripts.
+    if root != ROOT:
+        require(env.get("CLEAN_ALL_VLLM", "0") == "0", "disable legacy DSV41_CLEAN_ALL_VLLM before migration")
     for k, v in dict(RUNTIME="docker", LB_MODE="external", KV_OFFLOAD="1",
                      ALLOW_MULTI="0", SKIP_PATCHES="0", DOCKER_BIN="docker",
                      PROBE="0", OFFLINE="1").items():
@@ -106,6 +109,19 @@ def wait(predicate, timeout, reason):
     while not predicate():
         require(time.monotonic() < deadline, reason)
         time.sleep(2)
+
+
+def wait_for_legacy_lock(pidfile):
+    # Legacy watchdog sleeps can inherit FD 8 past the monitor's exit.
+    # Release our probe before the old drain-stop takes its own exclusive lock.
+    with open(pidfile + ".lock", "a") as lock:
+        def acquired():
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                return False
+        wait(acquired, 60, "previous watchdog lock still held")
 
 
 def systemd_active():
@@ -179,6 +195,13 @@ dsv41_find_router_pid || :
         if argv == [""]:
             return None
         require(argv[-2:] == [str(self.root / "scripts/watchdog.sh"), "run"], "unowned watchdog")
+        try:
+            require(Path("/proc", str(pid), "fd", "8").samefile(str(path) + ".lock"),
+                    "watchdog belongs to another instance")
+        except FileNotFoundError:
+            if not Path("/proc", str(pid)).exists():
+                return None
+            raise RuntimeError("cannot verify watchdog lock")
         return pid
 
     def check_live(self):
@@ -204,6 +227,7 @@ dsv41_find_router_pid || :
             self.script("watchdog", "stop", "--all")
             return
         wait(lambda: not self.watchdog(), 30, "watchdog still running")
+        wait_for_legacy_lock(self.env["WATCHDOG_PID_FILE"])
         self.script("watchdog", "drain-stop")
         self.script("container", "down")
 

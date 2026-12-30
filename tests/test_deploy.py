@@ -1,10 +1,12 @@
 """Failure injection without Docker, systemd, an accelerator or real credentials."""
 from pathlib import Path
+import fcntl
 import hashlib
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -63,6 +65,31 @@ class DeployTest(unittest.TestCase):
             candidate.stop("systemd")
         candidate.script.assert_called_once_with("watchdog", "stop", "--all")
 
+    def test_legacy_stop_waits_for_inherited_watchdog_lock(self):
+        old = object.__new__(deploy.Service)
+        old.root = self.old.root
+        old.env = {"WATCHDOG_PID_FILE": str(self.base / "watchdog.pid")}
+        old.check_processes = Mock()
+        old.watchdog = Mock(return_value=None)
+        lock = self.base / "watchdog.pid.lock"
+        # Legacy drain-stop uses a nonblocking lock even if a child of the
+        # previous monitor is still finishing its sleep.
+        def command(name, *args):
+            if name == "watchdog":
+                with lock.open("r") as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.events.append((name,) + args)
+        old.script = command
+        with lock.open("w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            release = threading.Timer(0.2, fcntl.flock, (held, fcntl.LOCK_UN))
+            release.start()
+            try:
+                old.stop("manual")
+            finally:
+                release.join()
+        self.assertEqual(self.events, [("watchdog", "drain-stop"), ("container", "down")])
+
     def test_unknown_owner_or_shutdown_aborts(self):
         self.old.stop.side_effect = RuntimeError("drain")
         with self.assertRaisesRegex(RuntimeError, "drain"):
@@ -111,6 +138,11 @@ DSV41_STATE_DIR=/data/a3-v035rc1
 """)
         env = {k: v for k, v in os.environ.items() if not k.startswith("DSV41_")}
         with patch.dict(os.environ, env, clear=True), patch.object(deploy, "ROOT", self.new.root):
+            override = conf.with_name("dsv41.local.env")
+            deploy.atomic(override, "DSV41_CLEAN_ALL_VLLM=1\n")
+            with self.assertRaisesRegex(RuntimeError, "CLEAN_ALL_VLLM"):
+                deploy.Service(self.old.root)
+            override.unlink()
             old = deploy.Service(self.old.root)
             deploy.initialize(old)
             new = deploy.Service(self.new.root)
