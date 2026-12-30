@@ -7,10 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Atlas A3 v0.35.0rc1
 
+- Enable bounded Fused MC2 in the production Docker template with independent container, instance, cache, log and PID paths. The [manual watchdog workflow](docs/production-perf.md) starts a cold deployment once and supports draining and stopping the group with `stop --all`.
 - Set the default context to 425984 tokens and the Docker host memory reserve to 64 GiB. Newly prepared production configurations use the new reserve and leave the rollback configuration intact.
 - Limit native W4A8 Fused MC2 to synchronized batches of 1–192 tokens on the 425984-token production profile. Keep ALLTOALL above that boundary, disable shared expert overlap and verify kernel files, model geometry, worker dispatches and KV capacity.
 - Decode internal tokenizer responses with msgspec and report per-rank load, DSpark acceptance and planned external KV reads.
-- Add a [single-cutover launcher](docs/production-perf.md) with a pre-drain compatibility check, an independent container, a recorded rollback target and a verified watchdog handoff.
+- Add a [single-cutover launcher](docs/automated-cutover.md) with a pre-drain compatibility check, an independent container, a recorded rollback target and a verified watchdog handoff.
 - Preserve text affinity for empty media options, charge streamed prefill until generation begins, and expose per-rank estimates alongside engine token-source counters.
 - Filter DSpark shards only after verifying the 1214 mappings, cache immutable attention dimensions, isolate compiled artifacts by runtime and avoid probing a missing torchcodec parent package.
 - Add a read-only DP4 and gateway report and an isolated mixed-load option to the existing benchmark.

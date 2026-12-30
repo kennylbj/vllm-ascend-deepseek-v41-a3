@@ -1,6 +1,6 @@
 # 离线部署指南：Kylin V10 + docker 运行时
 
-> 2026-12-29 的 v0.35.0rc1 生产组已有独立的[单次升级流程](production-perf.md)，沿用现有准入请求，长文本实验留在隔离节点。
+> **已安装生产镜像和权重的节点请直接使用 [watchdog 简明手册](production-perf.md)。** 本文供首次准备环境、隔离验收和排障使用。手动 watchdog 自动完成启动和准入，请勿同时执行下文的分步启动、resume 或长文本验收。
 
 本文面向**没有外网、宿主较老**的 A3 服务器（目标机：Kylin V10 aarch64，glibc 2.28，
 Python 3.7.9，Docker 29.3.1，镜像 `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3` 已 `docker load`），
@@ -38,7 +38,7 @@ Python 3.7.9，Docker 29.3.1，镜像 `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3`
 ### 1.3 结构
 
 ```
-宿主（Kylin）                               容器 dsv41-v035rc1（Ubuntu 22.04 镜像）
+宿主（Kylin）                               容器 dsv41-v035rc1-perf（Ubuntu 22.04 镜像）
 ────────────────────────────                ───────────────────────────────────
 watchdog.sh / kill_vllm.sh / doctor.sh      sleep infinity（--init）
         │  读 /proc、curl /health                 ▲
@@ -117,9 +117,9 @@ vi config/dsv41.local.env
 | `DSV41_SWA_BOUNDED_REPLAY` | `0` | 生产维持关闭。仅在独立验收时设为 `1`，切换前停止整组并清空旧池 |
 | `DSV41_EXTRA_SERVE_ARGS` | 空 | 只接受 `--disable-uvicorn-access-log` 与 `--enable-request-id-headers`，其余参数迁移到专用设置 |
 | `DSV41_API_KEY` | 需要你填 | Docker 对外服务必须启用 Bearer 鉴权，拒绝空值和示例密钥 |
-| `DSV41_STATE_DIR` | `/data/dsv41-v035rc1` | 容器 `/root/.cache`（编译缓存）与 `/root/ascend`（CANN 日志）落在这里 |
-| `DSV41_RESULTS` / `DSV41_LOG_DIR` | `/data/dsv41-v035rc1/logs` | 服务 / router / watchdog 日志 |
-| `DSV41_PID_DIR` | `/run/dsv41` | **必须是专用目录，不能是 `/tmp`** |
+| `DSV41_STATE_DIR` | `/data/dsv41-v035rc1-perf` | 容器 `/root/.cache`（编译缓存）与 `/root/ascend`（CANN 日志）落在这里 |
+| `DSV41_RESULTS` / `DSV41_LOG_DIR` | `/data/dsv41-v035rc1-perf/logs` | 服务 / router / watchdog 日志 |
+| `DSV41_PID_DIR` | `/run/dsv41-perf` | **必须是专用目录，不能是 `/tmp`** |
 | `DSV41_MAX_MODEL_LEN` | `425984` | 默认上下文长度，见第 10 节 |
 | `DSV41_GPU_MEM_UTIL` | `0.92` | 每个 die 需要的空闲 HBM 占比 |
 | `DSV41_LB_MODE` | `external` | 仅允许 `external` 或 `internal`，拼写错误或显式空值会终止启动 |
@@ -127,7 +127,9 @@ vi config/dsv41.local.env
 | `DSV41_KV_OFFLOAD` | `1` | Docker 预设启用 Memcache DRAM KV offload |
 | `DSV41_DP` / `DSV41_TP` | `4` / `4` | DP4/TP4，共 16 die |
 | `DSV41_HCCL_BUFFSIZE` | `1024` | HCCL 缓冲（MB） |
-| `DSV41_CONTAINER` | `dsv41-v035rc1` | 保留旧容器以便回滚 |
+| `DSV41_BOUNDED_MC2` | `1` | 固定 A3 生产参数下启用 1–192 tokens 融合通信。更改拓扑、批次或降级配置前先设为 0 |
+| `DSV41_INSTANCE_ID` | `dsv41-perf` | 新组的进程与池归属标识 |
+| `DSV41_CONTAINER` | `dsv41-v035rc1-perf` | 保留旧容器以便回滚 |
 | `DSV41_KV_POOL_GIB` | `256` | 现网 16 GiB × DP4 × TP4，独立 provider 全机仅分配一次 |
 | `DSV41_HOST_RESERVE_GIB` | `64` | KV 池和共享 Engram 之外，为模型加载、运行时和系统保留的主存余量 |
 | `DSV41_KV_PROTOCOL` | `device_sdma` | 仅限已确认 HCCS 和 LingQu ≥ 1.5 的节点 |
@@ -138,7 +140,7 @@ vi config/dsv41.local.env
 
 ---
 
-## 5. 创建容器
+## 5. 创建容器（分步验收）
 
 升级时使用[维护窗口流程](upgrade-v0.35.0rc1-plan.md#7-single-cutover-with-rollback)。先核对实际驱动、固件和第 10 节的内存要求。清除全部环境层中的旧变量 `DSV41_KV_DRAM_GIB_PER_WORKER`。保留原 API 密钥和模型绝对路径。新缓存目录名需包含 `v035rc1`。
 
@@ -153,7 +155,7 @@ make probe
 make hccl
 ```
 
-`up` 按镜像 ID 创建容器，核对两个 Git 基线，应用并校验六个补丁。随后启动 MetaService 和独立容量提供者。生产配置禁止跳过补丁。启动、探针与 doctor 会核对预先生成的 `$DSV41_RESULTS/x0ken0-1214.pin`。变更存储或文件后需重新执行完整校验。未通过校验必须查明原因，禁止自动替换权重。
+`up` 按镜像 ID 创建容器，核对两个 Git 基线，应用并校验十个补丁。随后启动 MetaService 和独立容量提供者。生产配置禁止跳过补丁。启动、探针与 doctor 会核对预先生成的 `$DSV41_RESULTS/x0ken0-1214.pin`。变更存储或文件后需重新执行完整校验。未通过校验必须查明原因，禁止自动替换权重。
 
 挂载清单（宿主路径存在才挂，缺失的可选项会打印 `⚠ 跳过不存在的挂载源`）：
 
@@ -218,7 +220,7 @@ ss -ltn | grep -E ':(802[0-5]|555[7-9]|5560)\b' || echo "ports free"
 
 ---
 
-## 7. 首次启动
+## 7. 首次启动（分步验收）
 
 切换时先关闭外部流量，停用 watchdog。按[升级方案](upgrade-v0.35.0rc1-plan.md#7-single-cutover-with-rollback)完成预检后执行 `make serve`。每次加载模型前都会检查主机与可见 cgroup 是否能容纳共享 Engram 和额外预留内存，已分配的池不重复计入。启动参数、补丁、权重清单、HCCL 和镜像共同决定编译缓存目录。首次编译需预留时间和磁盘。
 
@@ -238,7 +240,7 @@ bash scripts/serve.sh run
 | ACL graph 捕获 | 数十秒 | `ACL graph replay is active for the V2 target model` |
 | 就绪 | — | `Application startup complete.` |
 
-日志同时写入 `/data/dsv41-v035rc1/logs/serve_*.log`。启动参数回显里应能看到
+日志同时写入 `/data/dsv41-v035rc1-perf/logs/serve_*.log`。启动参数回显里应能看到
 `max_len=425984 prompt_tokens_details=1`、`offline=1`、`runtime=docker`。
 
 两条已知无害警告（`causal_conv1d_update` / `vllm._deepselect_C`）见
@@ -275,10 +277,12 @@ make smoke
 ### 8.1 watchdog（手动）
 
 ```bash
-# 未用 systemd 且已完成验收后执行
+# 按简明手册配置并核验权重，旧组已停，保持外部摘流
 bash scripts/watchdog.sh start          # 自动拉起服务并持续监控
 bash scripts/watchdog.sh status
 ```
+
+手动模式停机时，先在上游摘流，再执行 `bash scripts/watchdog.sh stop --all`。该命令会排空请求并停掉服务和容器组。只有 `stop` 时保留正在运行的服务。
 
 watchdog 在宿主运行：轮询 `/health`；服务异常时先清理**本部署**的残留进程，再确认容器在运行
 （`container.sh up`），然后重启服务。冷启动宽限期、失败冷却等参数见 `config/dsv41.docker.env.example`。
@@ -295,13 +299,15 @@ systemctl status dsv41-container
 
 `container.sh up` 完成后，systemd 以前台方式监督 `watchdog.sh run`。`systemctl stop dsv41-container` 只停止 watchdog，模型和 Docker 容器继续运行。查看 `journalctl -u dsv41-container`，对 failed 状态报警。手动后台模式和 systemd 只能选一种。
 
-确认独立池异常后，先在 `/run/dsv41` 标记排空，再取消池就绪状态。任一步写入失败都会停止 router 并让 watchdog 失败退出。保持入口关闭，检查挂载和权限后按回滚流程处理。watchdog 等待 `/router/drained`，默认最长 120 秒，超时可能中断长流。随后按 router、worker、provider、MetaService 顺序停机。恢复时先检查各 rank、池身份与 `runtime-check`，通过后解除排空。连续健康满 600 秒才重置两次重建额度。耗尽后进程非零退出，保持入口关闭并按切换方案回滚。不要通过无限重启单元绕过限制。
+确认独立池异常后，先在 `/run/dsv41-perf` 标记排空，再取消池就绪状态。任一步写入失败都会停止 router 并让 watchdog 失败退出。保持入口关闭，检查挂载和权限后按回滚流程处理。watchdog 等待 `/router/drained`，默认最长 120 秒，超时可能中断长流。随后按 router、worker、provider、MetaService 顺序停机。恢复时先检查各 rank、池身份与 `runtime-check`，通过后解除排空。连续健康满 600 秒才重置两次重建额度。耗尽后进程非零退出，保持入口关闭并按切换方案回滚。不要通过无限重启单元绕过限制。
 
 ---
 
 ## 9. 日常运维
 
 ### 更新服务参数
+
+使用生产模板的手动部署，在旧配置下摘流并执行 `bash scripts/watchdog.sh stop --all`，再按[简明手册](production-perf.md)更新和启动。下面的分步流程适用于独立验收或 systemd 托管。
 
 1. 关闭外部入口。systemd 模式执行 `systemctl stop dsv41-container`，手动托管执行 `make watchdog-stop`。不要同时使用两套托管。Docker 模式拒绝 `watchdog.sh restart`，避免旧参数继续生效。
 2. 保留旧配置，先执行 `make drain-stop`。它获取托管锁，等待请求结束再停止 router 与 worker。涉及池、拓扑、SWA、镜像或挂载时，再执行 `make container-down`。若 Docker 无法确认容器状态、worker 未退出或池身份异常，停止操作并查明原因。停止 provider 和 MetaService 前会核实两者的容器 ID 和归属。禁止单独删除 provider。
@@ -312,10 +318,10 @@ systemctl status dsv41-container
 | 目的 | 命令 |
 |---|---|
 | 总体状态 | `bash scripts/doctor.sh` / `STATUS=1 bash scripts/serve.sh` / `bash scripts/watchdog.sh status` / `bash scripts/container.sh status` |
-| 看日志 | `tail -f /data/dsv41-v035rc1/logs/serve_*.log`，`router.log`，`watchdog.log` |
+| 看日志 | `tail -f /data/dsv41-v035rc1-perf/logs/serve_*.log`，`router.log`，`watchdog.log` |
 | 重启服务 | 按本节更新服务参数流程执行 |
 | 只重启 router | `ROUTER_RESTART=1 bash scripts/serve.sh` |
-| 停服务 | 先执行 `systemctl stop dsv41-container` 或手动模式的 `make watchdog-stop`，再执行 `make drain-stop` |
+| 停服务 | 手动模式摘流后执行 `bash scripts/watchdog.sh stop --all`。systemd 模式先执行 `systemctl stop dsv41-container`，再执行 `make drain-stop` 和 `make container-down` |
 | 清理残留进程 | 先停止托管，再运行 `bash scripts/kill_vllm.sh --dry-run` 确认清理范围 |
 | 进入容器 | `bash scripts/container.sh shell` |
 | 在容器里跑压测 | `bash scripts/container.sh exec python3 scripts/bench_2k.py` |
@@ -372,7 +378,7 @@ router，以及带这个标记的进程：
 
 ```bash
 bash scripts/doctor.sh
-tail -n 200 /data/dsv41-v035rc1/logs/serve_*.log
+tail -n 200 /data/dsv41-v035rc1-perf/logs/serve_*.log
 bash scripts/container.sh status
 ```
 
@@ -380,14 +386,14 @@ bash scripts/container.sh status
 |---|---|---|
 | `container.sh up`：`本机没有镜像` | tag 不同或未 load | `docker images`；`docker load -i <tar>`；设置 `DSV41_IMAGE` |
 | `缺少必需的挂载源 …` | 驱动 / npu-smi 不在默认位置 | 确认 `/usr/local/Ascend/driver/lib64`、`/usr/local/bin/npu-smi` |
-| `DSV41_PID_DIR 不能是 /tmp` | docker 运行时 pid 目录要整体挂载 | `DSV41_PID_DIR=/run/dsv41` |
+| `DSV41_PID_DIR 不能是 /tmp` | docker 运行时 pid 目录要整体挂载 | `DSV41_PID_DIR=/run/dsv41-perf` |
 | 探针 `ImportError` / `libXXX.so: cannot open` | 驱动库未挂载或环境缺失 | `container.sh shell` 后 `ldd` 对应库；确认挂载，检查 `scripts/image_env.sh` |
 | 探针 `npu_count` < 16 | 设备未进容器 | `ls /dev/davinci*`（应 16 个 + manager）；确认 `DSV41_DOCKER_PRIVILEGED=1` 且已 `recreate` |
 | `Free memory on device … less than desired …` | 这些 die 的 HBM 被其它进程占用 | 停掉占用者，或调低 `DSV41_GPU_MEM_UTIL` |
 | `Address already in use` | 8020–8025 / 5557–5560 被占用 | 释放端口或改端口配置 |
 | 启动阶段长时间无输出、疑似访问外网 | 离线变量没生效 | 日志里确认 `offline=1`；`DSV41_OFFLINE=1` |
 | 启动报 `max_model_len` / block 相关错误 | 长度超出 KV 预算或未与 block 对齐 | 确认长度是 128 的整数倍（默认 425984 = 3328 × 128），容量不足时回滚 |
-| `serve.sh` 报 `容器 dsv41-v035rc1 未运行` | 容器停了 | `bash scripts/container.sh up` |
+| `serve.sh` 报 `容器 dsv41-v035rc1-perf 未运行` | 容器停了 | `bash scripts/container.sh up` |
 | 改了挂载没生效 | 容器参数创建时固化 | `bash scripts/container.sh recreate` |
 | watchdog 反复重启 | 服务确定性启动失败 | `watchdog.sh stop` 后 `serve.sh run` 看完整错误 |
 | 请求 401 / 404 | 缺 Bearer / `model` 名不一致 | 带 `Authorization`；`model` 必须是 `dsv41` |
@@ -400,7 +406,7 @@ bash scripts/container.sh status
 ## 13. 上线检查清单
 
 - [ ] `docker images` 能看到 `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3`
-- [ ] `config/dsv41.local.env`：`DSV41_RUNTIME=docker`、模型路径、**强随机** `DSV41_API_KEY`、`DSV41_PID_DIR=/run/dsv41`
+- [ ] `config/dsv41.local.env`：`DSV41_RUNTIME=docker`、模型路径、**强随机** `DSV41_API_KEY`、`DSV41_PID_DIR=/run/dsv41-perf`
 - [ ] 两份项目配置和 systemd 覆盖文件如存在，均为服务用户所有的普通文件，权限 `0600` 或 `0400`
 - [ ] 生产使用 `DSV41_LB_MODE=external`、`DSV41_KV_OFFLOAD=1`、`DSV41_ALLOW_REDUCED_PROFILE=0`、`DSV41_SWA_BOUNDED_REPLAY=0`
 - [ ] 停流前 `make checkpoint` 通过，完成回滚准备

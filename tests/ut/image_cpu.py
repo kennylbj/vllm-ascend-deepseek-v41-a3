@@ -1,8 +1,11 @@
 """CPU-only CLI and patch checks. No device discovery or hardware execution."""
 import importlib.util
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -29,6 +32,26 @@ class ImageTest(unittest.TestCase):
         quant = parser._option_string_actions["--quantization"]
         if quant.choices is not None and "ascend" not in quant.choices:
             quant.choices = [*quant.choices, "ascend"]
+        # Use an isolated copy so we can exercise the shipped file without
+        # inheriting an operator's environment or changing the checkout.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        shutil.copytree("scripts", root / "scripts")
+        (root / "config").mkdir()
+        config = root / "config/dsv41.local.env"
+        config.write_text(Path("config/dsv41.docker.env.example").read_text()
+                          .replace("change-me-to-a-long-random-string", "redact-check"))
+        config.chmod(0o600)
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("DSV41_")}
+        effective = subprocess.check_output(["bash", "scripts/serve.sh", "print-args"],
+                                            cwd=root, env=clean, text=True).splitlines()
+        self.assertNotIn("redact-check", effective)
+        production = parser.parse_args(effective[1:])
+        self.assertEqual(production.additional_config["enable_fused_mc2"], 1)
+        self.assertFalse(production.additional_config["multistream_overlap_shared_expert"])
+        self.assertEqual(production.max_model_len, 425984)
+        self.assertIsNotNone(production.kv_transfer_config)
         for state, replay, bounded in (("0", "0", "0"), ("0", "1", "0"), ("1", "0", "0"),
                                        ("1", "1", "0"), ("1", "0", "1")):
             env = dict(os.environ, DSV41_RUNTIME="docker", DSV41_KV_OFFLOAD=state,

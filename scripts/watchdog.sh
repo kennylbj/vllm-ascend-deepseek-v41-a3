@@ -15,6 +15,7 @@
 # Usage:
 #   bash scripts/watchdog.sh start     # background watchdog
 #   bash scripts/watchdog.sh stop      # stop watchdog only (server keeps running)
+#   bash scripts/watchdog.sh stop --all  # manual Docker: drain and stop the whole group
 #   bash scripts/watchdog.sh status
 #   bash scripts/watchdog.sh drain-stop | resume  # after stopping the owner
 #   bash scripts/watchdog.sh run       # foreground (debug)
@@ -85,31 +86,52 @@ is_healthy() {
 
 # ---- watchdog process discovery -------------------------------------------
 # Works even when the pid file was lost (manual start, tmp cleanup, reboot).
+watchdog_matches() {
+  local pid="$1" exe script action
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" != "$$" ] && [ -r "/proc/$pid/cmdline" ] || return 1
+  {
+    IFS= read -r -d '' exe || return 1
+    # Under binfmt emulation /proc prefixes argv with QEMU and the guest binary.
+    if [[ "${exe##*/}" = qemu-aarch64* ]]; then
+      IFS= read -r -d '' exe && [ "${exe##*/}" = bash ] && IFS= read -r -d '' exe || return 1
+    fi
+    IFS= read -r -d '' script && IFS= read -r -d '' action
+  } < "/proc/$pid/cmdline" 2>/dev/null || return 1
+  [[ "${exe##*/}" = bash && "$action" = run ]] || return 1
+  [[ "$script" = /* ]] || script="/proc/$pid/cwd/$script"
+  [ "$(readlink -f "$script")" = "$SELF" ]
+}
+
 find_watchdog_pid() {
-  local pid="" p cmd
+  local pid="" p
   if [ -f "$DSV41_WATCHDOG_PID_FILE" ]; then
     pid=$(cat "$DSV41_WATCHDOG_PID_FILE" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
-      case "$cmd" in
-        *"watchdog.sh"*"run"*) echo "$pid"; return 0 ;;
-      esac
-    fi
+    if watchdog_matches "$pid"; then echo "$pid"; return 0; fi
   fi
   for p in /proc/[0-9]*; do
     pid=${p#/proc/}
-    [ "$pid" = "$$" ] && continue
-    [ -r "$p/cmdline" ] || continue
-    cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || continue
-    case "$cmd" in
-      *"watchdog.sh"*"run"*) echo "$pid"; return 0 ;;
-    esac
+    if watchdog_matches "$pid"; then echo "$pid"; return 0; fi
   done
   return 1
 }
 
+# Two releases share the public ports. Never adopt or clean up the other
+# release's supervisor or router just because it occupies the desired port.
+check_endpoint_owners() {
+  [ "$DSV41_RUNTIME" = docker ] || return 0
+  local pid
+  for pid in "$(dsv41_find_serve_pid || true)" "$(dsv41_find_router_pid || true)"; do
+    [ -n "$pid" ] || continue
+    if ! grep -qazxF -- "DSV41_PROC_TAG=$DSV41_INSTANCE_ID" "/proc/$pid/environ" 2>/dev/null; then
+      log "Cannot verify ownership of pid=$pid for $DSV41_INSTANCE_ID. Check the previous deployment."
+      return 1
+    fi
+  done
+}
+
 # ---- start / stop ----------------------------------------------------------
 start_service() {
+  check_endpoint_owners || return 1
   if is_healthy; then
     log "服务已健康 ($HEALTH_URL), 跳过启动"
     return 0
@@ -127,7 +149,13 @@ start_service() {
     touch "$DSV41_DRAIN_FILE" || return 1
   fi
   log "启动服务: bash $SERVE_SCRIPT (端口 $DSV41_PORT)"
-  nohup bash "$SERVE_SCRIPT" 8>&- >> "$LOG_FILE" 2>&1 &
+  if [ "$DSV41_BOUNDED_MC2" = 1 ]; then
+    # The launcher itself backgrounds both processes. Wait for its checks and
+    # submission so a failed launch cannot be mistaken for a slow startup.
+    bash "$SERVE_SCRIPT" 8>&- >> "$LOG_FILE" 2>&1 || return 1
+  else
+    nohup bash "$SERVE_SCRIPT" 8>&- >> "$LOG_FILE" 2>&1 &
+  fi
 
   local waited=0 pid no_process_since=0
   while [ "$waited" -lt "$DSV41_STARTUP_TIMEOUT" ]; do
@@ -235,6 +263,7 @@ drain_router() {
 
 stop_service() {
   local pid
+  check_endpoint_owners || return 1
   if [ "$DSV41_RUNTIME" = docker ]; then
     drain_router || return 1
     stop_router
@@ -278,6 +307,17 @@ run_loop() {
       log "Invalid deployment receipt, refusing attachment"
       return 1
     fi
+  fi
+  # A cold launch has no pool yet. Start once with the router drained, and
+  # leave failures for operator rollback instead of entering pool recovery.
+  if [ "$DSV41_BOUNDED_MC2" = 1 ] && [ "$ever_healthy" = 0 ] &&
+     ! dsv41_find_serve_pid >/dev/null; then
+    touch "$DSV41_DRAIN_FILE" || return 1
+    if ! start_service; then
+      log "Initial startup failed. Keep ingress closed and check the logs before rollback."
+      return 1
+    fi
+    ever_healthy=1
   fi
   while true; do
     rotate_log
@@ -366,6 +406,18 @@ cmd_start() {
     echo "watchdog 已在运行 (pid=$existing)"
     return 0
   fi
+  if [ "$DSV41_BOUNDED_MC2" = 1 ]; then
+    if [ -z "$DSV41_API_KEY" ] || [ "$DSV41_API_KEY" = change-me-to-a-long-random-string ]; then
+      log "Set DSV41_API_KEY before starting the production watchdog"
+      return 1
+    fi
+    bash "$SERVE_SCRIPT" print-args >/dev/null || return 1
+    check_endpoint_owners || return 1
+    if [ ! -s "$DSV41_RESULTS/x0ken0-1214.pin" ]; then
+      log "Missing checkpoint pin. Run make checkpoint in this deployment first."
+      return 1
+    fi
+  fi
   rm -f "$DSV41_WATCHDOG_PID_FILE"
   nohup bash "$SELF" run >> "$LOG_FILE" 2>&1 &
   echo $! > "$DSV41_WATCHDOG_PID_FILE"
@@ -379,15 +431,34 @@ cmd_stop() {
     kill "$pid" 2>/dev/null || true
     local i
     for i in $(seq 1 10); do
-      kill -0 "$pid" 2>/dev/null || break
+      watchdog_matches "$pid" || break
       sleep 1
     done
-    kill -9 "$pid" 2>/dev/null || true
+    if watchdog_matches "$pid"; then kill -9 "$pid" 2>/dev/null || return 1; fi
     echo "watchdog 已停止 (pid=$pid，不影响 vLLM 服务)"
   else
     echo "watchdog 未运行"
   fi
   rm -f "$DSV41_WATCHDOG_PID_FILE"
+}
+
+cmd_stop_all() {
+  if [ "$DSV41_RUNTIME" != docker ] || [ "${DSV41_CLEAN_ALL_VLLM:-0}" != 0 ]; then
+    log "stop --all requires scoped Docker cleanup"
+    return 1
+  fi
+  if systemctl is-active --quiet dsv41-container.service 2>/dev/null; then
+    log "Stop dsv41-container.service first"
+    return 1
+  fi
+  if [[ ! "$DSV41_DRAIN_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    log "Invalid drain timeout"
+    return 1
+  fi
+  check_endpoint_owners && cmd_stop || return 1
+  exec 8>"$DSV41_WATCHDOG_PID_FILE.lock" || return 1
+  flock -w 60 8 || { log "Watchdog lock still held"; return 1; }
+  stop_service && bash "$SELF_DIR/container.sh" down
 }
 
 cmd_status() {
@@ -424,9 +495,16 @@ cmd_restart() {
 
 # Sourcing supports isolated failure-path tests without spawning real services.
 if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+if [ "${STOP:-0}" = 1 ] || [ "${STATUS:-0}" = 1 ] || [ "${ROUTER_RESTART:-0}" = 1 ]; then
+  log "Unset STOP, STATUS and ROUTER_RESTART before invoking the watchdog"
+  exit 1
+fi
 case "${1:-status}" in
   start)   dsv41_require_profile && cmd_start ;;
-  stop)    cmd_stop ;;
+  stop)
+    if [ "$#" = 1 ]; then cmd_stop
+    elif [ "$#" = 2 ] && [ "$2" = --all ]; then cmd_stop_all
+    else echo "Usage: watchdog.sh stop [--all]" >&2; exit 2; fi ;;
   status)  cmd_status ;;
   restart) cmd_restart ;;
   run|drain-stop|resume)
@@ -443,5 +521,5 @@ case "${1:-status}" in
     echo "$$" > "$DSV41_WATCHDOG_PID_FILE" || exit 1
     trap 'rm -f "$DSV41_WATCHDOG_PID_FILE"' EXIT
     run_loop ;;
-  *) echo "用法: $0 {start|stop|status|restart|run|drain-stop|resume}"; exit 1 ;;
+  *) echo "用法: $0 {start|stop [--all]|status|restart|run|drain-stop|resume}"; exit 1 ;;
 esac

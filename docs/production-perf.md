@@ -1,119 +1,95 @@
-# A3 1214 W4A8 单次切换
+# A3 Docker 部署简明手册
 
-这个流程只覆盖已经运行的 v0.35.0rc1 Docker 生产组，基线为 `master 1238339`。升级后保留 425984 上下文、DP4 × TP4、EP、K=5、FULL_DECODE_ONLY、4096 tokens/步、32 seqs、0.92 显存利用率、128 block、4096 保留间隔、关闭 bounded replay 和 256 GiB 独立 device_sdma 池。启动脚本和两份配置示例默认上下文均为 425984。**不要用示例覆盖现场配置**。其它镜像、拓扑或首次安装请看[原部署流程](offline-deployment.md)。
+适用于已安装固定 `v0.35.0rc1-a3` 镜像和 x0ken0 1214 W4A8 权重的单机 A3（16 个逻辑设备）。使用原服务用户和干净的 shell。以下按手动 watchdog 托管、服务端口 8021 编写。外部网关由运维人员摘流和放流。
 
-## 本次发布范围
-
-本次使用固定镜像的 W4A8 Fused MC2 mode 1。仅 `prepare` 新建的独立配置启用 `DSV41_BOUNDED_MC2=1`，通用启动默认值仍为 0。有效引擎参数只允许 `enable_fused_mc2` 从 0 变为 1 和 `multistream_overlap_shared_expert` 从 true 变为 false。保留共享专家 TP4 分片、原图桶、外部 cost 路由、缓存键、KV 事件和 kv_both。Shared Expert DP、NPUGraphEx、MegaMoE 和新 Triton 内核都未启用。
-
-主模型和草稿模型按各 DP 同步后的最大 token 数选择通信。1–192 走融合算子，193–4096 走 ALLTOALL，短预填充也可能走融合。192 对应 32 个请求各验证 6 个 token。仅加载 KV 时可能没有 token 数，此时不选融合。禁止某一个 rank 在算子出错后单独改用另一种通信方式。
-
-融合算子需要额外工作区，关闭共享专家多流也影响大批次。离线检查无法确定净显存占用、精度或吞吐收益。**只尝试一次候选启动**。准备失败保持原组，启动或准入失败按下文恢复原组。不要在维护窗口尝试其他开关组合。
-
-## 维护前
-
-- 在原服务用户的干净 shell 操作。需要 Linux、宿主 Python 3.7+、Docker、原镜像、访问 `/run` 和现网目录的权限。服务参数和密钥应已保存在旧项目的 `config/dsv41.env` 或 `config/dsv41.local.env`，权限 0600 或 0400。只支持原仓库的手动托管、无 watchdog 或标准 `dsv41-container.service`。独立 systemd 环境覆盖、外部进程托管和自定义 Docker 参数需单独核对。
-- 外部网关摘流和恢复由已有发布系统负责。准备时保持旧服务健康并允许本机探测。保留原目录、容器可写层、镜像、模型、旧状态和缓存。不要在旧目录切分支、删除 drain 文件或重建旧容器。
-- 按上次约 613 秒的启动时间，建议预留 40–45 分钟，含回退时间。首次切换按冷启动估算。若池初始化或启动超时，维护可能超过此预算。实际模型加载、HCCL、图捕获、共享内存、精度与吞吐仍依赖现场硬件。
-
-将同一批次的发布包和对应的 SHA-256 文件放入 `/opt`。早期候选包可能同名，请核对发布摘要。以下命令假设原目录与仓库示例相同。若目标目录、容器名或状态目录已被前版占用，停止准备，先核实原部署及回退依赖。
-
-```bash
-set -e
-cd /opt
-sha256sum -c dsv41-v035rc1-perf.tar.gz.sha256
-test ! -e dsv41-v035rc1-perf
-tar -xzf dsv41-v035rc1-perf.tar.gz
-cd /opt/dsv41-v035rc1-perf
-bash scripts/deploy.sh prepare --previous /opt/vllm-ascend-deepseek-v41-a3
-bash scripts/deploy.sh status
-```
-
-仅在上一步成功后继续。首次准备会在新目录生成 0600 的本机配置，沿用旧模型路径和鉴权，容器名、实例、状态和 PID 目录加 `-perf`，日志进入新状态目录的 `logs`。首次生成配置时会将 `DSV41_HOST_RESERVE_GIB` 设为 `64`，即使旧配置显式指定了 `128`。旧目录及其回退参数保持原样。若新目录已有配置，`prepare` 不会覆盖它，升级前请核对有效值。禁止把生成后的目录重新打包分发。
-
-`prepare` 验证旧服务健康、池代际、容器挂载和镜像、有效参数、磁盘、HDK 文件及内存信息。在断网临时容器里应用和校验双树补丁，复核现有完整 SHA-256 校验记录、索引、文件身份和实际张量头部。不会占用新 NPU、创建新池或开业务端口。完整记录缺失或变更时阻断，按旧目录的 `make checkpoint` 核对原模型后重新准备。新组分配 256 GiB 池前要求约 526 GiB 可用主存，加载模型前要求约 270 GiB。两次检查均含约 206 GiB 共享 Engram 和 64 GiB 预留。预留值只影响内存余量检查，实际内存峰值取决于现场负载。
-
-准备时额外检查 A3 的 `ascend910_93` 内核文件、描述符、torch 注册和 vendor API 符号。确认输出含 `A3 W4A8 kernel, vendor symbols and torch registration verified`。校验主模型 40 层 × 384 专家、草稿 3 层 × 128 专家的三组投影、量化类型、scale、scale_bias 及各层共享专家。任何必需项不符均在摘流前阻断。禁止跳过检查。
-
-只有 `.cutover/state.json` 显示 `prepared` 才能升级。它保存托管方式、旧目录与容器 ID、配置和源码摘要、启动指纹及校验记录摘要。保存准备输出，重点看实际可过滤的主模型分片和接口警告。可选的草稿映射审计失败会沿用完整加载。DCMI v2、libhcom 和主机名解析警告保留给驱动维护方，禁止通过伪造库链接消除。
-
-## 切换
-
-**先在外部网关关闭入口**，保留 loopback 健康和准入请求。确认后执行一次。
-
-```bash
-bash scripts/deploy.sh upgrade --ingress-closed
-bash scripts/deploy.sh status
-```
-
-参数是操作员对外部摘流的声明。脚本无法修改或验证网关配置。不要并发执行其它 make 或 systemctl 操作。
-
-1. 复核准备时的指纹与权重记录。停止唯一托管方，原目录排空，停止原 worker，确认停止后关闭原池。排空使用现场期限，缺省 120 秒，到期会中断仍在运行的流。
-2. 在独立新目录保持排空，启动新容器及空池，仅提交一次模型启动。等待 supervisor、四个 rank 和 router 就绪，模型就绪等待上限 1200 秒。
-3. 通过原有 `resume` 检查匿名访问被拒、每个 rank 的一条鉴权短请求、16 个加载进程及每进程 125 个草稿参数、16 个实际 FULL 调度记录、池容量与代际、async、hybrid 和 SWA。新组还需通过下表检查。这里需要允许四条内部短生成。不会执行长文本验收或压测。如果连准入请求也不允许，不应使用这个自动放行流程。
-4. 通过后恢复原托管方式。systemd 使用本次专属的 `90-dsv41-cutover.conf` 指向新目录。首次接管验证同一次启动的短期凭据，避免重复生成。检查命令退出码、`active`、新容器和池健康、原容器 exited、托管状态及共享端口健康，**均符合后才恢复外部流量**。
-
-| 新组放行条件 | 核实内容 |
+| 新版本日常操作 | 在新目录执行 |
 |---|---|
-| 启动 profile | A3、并行配置、K5、融合模式、容量 192 和主草稿同步条件，不能跳过 DP 同步。 |
-| 16 条不同坐标的 `DSV41_MC2` | 每个 worker 在 profile 或图捕获阶段经过主草稿融合调用和主模型 ALLTOALL。日志中的 24、8 为本地专家数。要求分配给 KV 的预算和图捕获内存均为正。 |
-| 4 个 `EngineCore_DP` | 每个 rank 的 `NPU KV cache size` 至少覆盖 425984 tokens。上次约为 594 万，放流后留意下降幅度。 |
-| `DSV41_DRAFT_FULL` | 四条短生成触发的真实草稿 FULL 调度。上面的启动记录不能证明后续所有请求的图重放、设备端计算精度或融合占比。 |
+| 启动 | `bash scripts/watchdog.sh start` |
+| 查看状态 | `bash scripts/watchdog.sh status` |
+| 摘流后排空并停整组 | `bash scripts/watchdog.sh stop --all` |
+| 仅停止守护进程，保留推理服务 | `bash scripts/watchdog.sh stop` |
 
-## 恢复
+## 1. 首次安装，旧服务继续运行
 
-从 `starting-new` 起新版本启动或准入检查失败，脚本自动尝试停新组、还原托管配置并启动原组。即使恢复成功，升级命令也返回失败。保持外部入口关闭，先执行 `status`。确认 `restored`、原组健康和托管正常后再恢复流量，不能重复执行回退。旧池数据需重新预热。
-
-若已经放流后出现关键异常，先在网关再次摘流，再从**新目录**执行以下命令。
+将本次发布包和同批次 SHA-256 文件放入 `/opt`。保留旧目录、旧容器和配置供回退。若新目录已存在，先确认版本和实例归属，切勿覆盖。
 
 ```bash
-bash scripts/deploy.sh rollback --ingress-closed
-bash scripts/deploy.sh status
+cd /opt &&
+sha256sum -c dsv41-v035rc1-perf.tar.gz.sha256 &&
+test ! -e dsv41-v035rc1-perf &&
+tar -xzf dsv41-v035rc1-perf.tar.gz &&
+cd dsv41-v035rc1-perf &&
+install -m 600 config/dsv41.docker.env.example config/dsv41.local.env &&
+vi config/dsv41.local.env
 ```
 
-`rollback` 仅接受 `active`、`starting-new` 或 `stopping-new`。若卡在 `stopping-old`、`restoring-old`，或进程归属、文件摘要、池状态无法确认，维持摘流，核对旧目录和两组容器状态。仅在另一组完全停止且身份已核实时，按[原操作手册](offline-deployment.md#更新服务参数)从原目录恢复。不要跳过原验证或手动移除屏障。旧代码参考包不能替代原目录和原容器。
-
-## 被动观测
-
-先单独标记冷池阶段。稳定后看至少 6 个可比的完整五分钟窗口，记录输出长度、完成轮次、排队和 TTFT。原现场导出可用以下命令复算。时间段左闭右开，服务日志只选一个自然年内的单次启动，ZIP 只读取唯一的 serve 日志。启动字段覆盖整个日志。
+只需核对 `DSV41_MODEL` 的绝对路径并填入原 `DSV41_API_KEY`。不要把旧配置覆盖到新模板上。确认新实例名和目录未被其他部署使用。
 
 ```bash
-python3 scripts/perf_report.py tmp/logs/dsv41-v035rc1.zip \
-  --csv tmp/logs/模型指标_localProvider_dsv41_202612291544.csv \
-  --since 2026-12-29T15:05 --until 2026-12-29T15:40
+cd /opt/dsv41-v035rc1-perf &&
+make checkpoint
 ```
 
-| 基线 | 原值 |
-|---|---:|
-| 四 rank 完整 10 秒窗口 / 低于 400 token/s | 210 / 61 |
-| 引擎生成均值 | 746.43 token/s |
-| total 减 kvpool hit 至少 50K 的日志数 | 25 |
-| 上游吞吐 / 单请求均值 | 666.63 / 16.60 token/s |
-| 上游命中率窗口均值 | 96.934% |
-| 上游完成调用 / 完成轮次 | 2300 / 57 |
+权重校验会读取约 490 GiB，建议在低峰执行。**失败时保留旧服务，不进入下一步。** 校验成功后，同一权重和校验记录无需每次启动重做。若文件、存储或校验记录变化，请重新核对。
 
-长事件是估算，可能漏掉零命中。实际输入来源用各 rank 的 `prompt_tokens_by_source` 计数差分。不要用引擎均值与网关均值直接比较。建议观察目标为上游 800 token/s、单请求 19 token/s、命中率 96% 和低吞吐窗口不超过 20%。若连续三个可比稳态窗口上游低于约 567 token/s，且排队恶化、输出长度相近，人工复核是否回退。出现 worker 丢失、HCCL 致命错误或确认输出错误，优先摘流。
+## 2. 切换时停止旧服务
 
-`diagnostics` 给出各 DP 的 prompt 与 generation token/s、运行和排队数、草稿接受率、KV 容量及 worker 内存。按窗口汇总的 `planned_load_tokens_by_dp` 来自 `need to load`，日志没有实际搬运量时 `actual_load_tokens` 为 null。旧日志没有 MC2 标记时 worker 表为空。放流后只读取已有业务指标，无需发起基准测试。
+**先在上游关闭外部流量。** 以下为旧版命令，按现场修改旧项目路径。若旧服务由 systemd 托管，用 `systemctl stop dsv41-container.service` 替代第一条 watchdog 命令，并确保旧单元不会随重启拉起。不要让两个托管方同时运行。
 
-## 实现边界
+```bash
+cd /opt/vllm-ascend-deepseek-v41-a3 &&
+bash scripts/watchdog.sh stop &&
+bash scripts/watchdog.sh drain-stop &&
+bash scripts/container.sh down &&
+bash scripts/container.sh status
+```
 
-- DSpark 使用原生全分片筛选接口。只省略全部名字都属于 `layers.<数字>.*` 的分片。主模型、多线程加载器、混合片、MTP、头部、量化及 WKV 合并路径不变。运行时用校验过的名称函数比较筛选前后的输入，125 项检查只是补充。
-- 只缓存每个 DSA builder 固定的五个整数维度。内部 `/tokenize` 的标准 UTF-8 JSON 响应使用 msgspec 解码，其他编码保留 aiohttp 解析。客户端请求体、摘要、分块、分值与流式响应协议沿用原逻辑。
-- 编译目录按镜像、补丁、模型清单、参数、依赖、驱动及芯片隔离，覆盖 vLLM、Inductor、Triton、Numba 和 Python 字节码。无法确定硬件或目录标记异常时走冷目录。仅使用受信任的本机缓存。目录存在不代表命中，查看日志中的 AOT 实际加载次数。
-- `scripts/bench_dual.py --lab-mixed` 仅供将来的隔离测试节点，要求 DP4 和鉴权。44 条预热后解码流全部返回首个文本才插入一条长冷输入。该选项不在发布流程中。
+确认旧主容器为 `exited`、旧池已关闭、设备已释放后再继续。排空默认最多等待 120 秒，超时可能中断剩余请求。首次安装且节点空闲可跳过此节。
 
-## 本次离线验证范围
+## 3. 启动并确认就绪
 
-使用本地 Linux ARM64 `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3`，ID 为 `sha256:154016730f23aa39fc0e3957ce84dec51dd81160620305e0ee17df3d277b6561`。禁用拉取和外部网络。测试使用模拟权重、CPU 和回环网络。
+```bash
+cd /opt/dsv41-v035rc1-perf &&
+bash scripts/watchdog.sh start
+```
 
-| 检查 | 覆盖 |
-|---|---|
-| 宿主机 | `make lint` 和 `make test` 通过。91 项中 6 项因缺少 Linux 进程接口或可选依赖跳过。 |
-| 镜像通用测试 | 157 项通过。补充故障注入和长输入后定向回归 87 项通过，批次有重叠。覆盖最大 425984 tokens 的解析和前缀摘要。 |
-| 通信 | 提取安装后的 Python 函数，用模拟进程组遍历 1–4096、三种负载和主草稿共 24576 项。验证 MRV2 在边界和空 rank 上使用 DP 最大值。模拟两条路径的权重引用、算子调用失败和证据缺失。没有运行 HCCL 或 NPU 内核。 |
-| 补丁 | 两个源树共 10 个 Python 补丁，验证重复安装、漂移拒绝、还原和重新安装。用实际整片选择函数读取合成 safetensors。检查全主模型片、混合片、未知键、量化 scale、三层 WKV 和故意错误的映射。 |
-| 服务 | 镜像的真实 MetaService 在回环接口启动。四 rank 模拟服务覆盖流式转发、首帧、取消、鉴权、池代际和准入。旧 `1238339` 与候选目录分别读取本机测试配置，模拟容器和模型进程后走通正常升级后主动回退、准入失败后自动恢复两条路径。 |
-| 现场数据 | 用原始 ZIP 和 CSV 回放了上表的 35 分钟。吞吐与命中率均来自原服务。 |
+启动命令在后台运行。watchdog 自动创建或启动容器、应用补丁、建池、加载模型，并在解除排空前完成四个 rank 各一次鉴权短生成以及 16 个 worker 的通信、图执行和 KV 容量检查。无需再执行 `prepare`、`upgrade`、`make serve` 或 `make resume`。
 
-离线测试没有使用生产密钥、真实权重或 NPU，未实际更改 systemd、驱动或网关。启动节省秒数、整体吞吐收益及回答一致性需要依赖真实环境确认。
+```bash
+tail -f /data/dsv41-v035rc1-perf/logs/watchdog.log
+# 看到“服务已就绪”后按 Ctrl+C 退出日志查看
+bash scripts/watchdog.sh status
+bash scripts/container.sh pool-health &&
+curl --noproxy '*' -fsS http://127.0.0.1:8021/router/ready &&
+curl --noproxy '*' -fsS http://127.0.0.1:8021/health
+```
+
+确认 watchdog、vLLM 和 router 均在运行，状态为 `HTTP 200` 且上述检查全部成功后，才可恢复上游流量。新池需要预热。模型日志位于 `/data/dsv41-v035rc1-perf/logs/serve_*.log`。
+
+## 4. 故障回退
+
+手动模式下新组冷启动只尝试一次，**不会自动切回旧版本**。若失败或放流后发现异常，保持或重新执行外部摘流，保存日志。确认以下停机命令成功后，才可从原目录恢复旧组。
+
+```bash
+cd /opt/dsv41-v035rc1-perf &&
+bash scripts/watchdog.sh stop --all &&
+bash scripts/container.sh status
+```
+
+确认新主容器已退出或未创建、池已释放。原先使用手动 watchdog 托管的旧组执行以下命令，原先使用 systemd 的恢复原单元。
+
+```bash
+cd /opt/vllm-ascend-deepseek-v41-a3 &&
+bash scripts/watchdog.sh start
+```
+
+等待旧组健康后再放流。停机或归属检查失败时，保留摘流并排查，禁止强行删除排空标记、容器或锁。
+
+## 默认配置
+
+- `dsv41-v035rc1-perf` 独立容器，实例 `dsv41-perf`，状态目录 `/data/dsv41-v035rc1-perf`，PID 目录 `/run/dsv41-perf`。
+- 425984 上下文，TP4、DP4、EP16、DSpark K5、4096 tokens/步、32 序列/rank，保留 FULL_DECODE_ONLY、外部 cost 路由及 256 GiB device_sdma 池。主存预留 64 GiB，建池前约需 526 GiB 可用主存，加载前约需 270 GiB。
+- 模板已启用 `DSV41_BOUNDED_MC2=1`。主草稿按跨 DP 最大 token 数选路，1–192 走 Fused MC2 mode 1，超过 192 走 ALLTOALL。共享专家仍按 TP4 分片，关闭共享专家多流、Shared Expert DP 和 NPUGraphEx。
+- 自动应用 10 个 Python 补丁，包含 DSA 维度缓存。DSpark 分片过滤需通过权重映射审计，失败时保留完整加载。编译缓存按运行环境隔离，分词解析和流式记账优化随代码生效。
+
+更多信息见[离线环境与排障](offline-deployment.md)、[被动观测与性能基线](automated-cutover.md#被动观测)。如需由脚本接管旧服务并自动尝试回退，请从全新目录改用[自动切换流程](automated-cutover.md)，不要混用两套操作。

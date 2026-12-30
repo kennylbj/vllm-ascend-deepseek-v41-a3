@@ -1,9 +1,9 @@
 # vllm-ascend-deepseek-v41-a3
 
 单机 Atlas A3，Linux ARM64，16 个逻辑设备。生产使用本地 Docker 镜像 `v0.35.0rc1-a3` 和已重组的 x0ken0 1214 W4A8 权重。
-切换前请阅读[升级与回滚方案](docs/upgrade-v0.35.0rc1-plan.md)和[离线验证记录](docs/v035-offline-results.md)。尚未在 A3 上验收。
+**部署请看 [watchdog 启停与回退简明手册](docs/production-perf.md)。** 本版已做离线验证，尚未在 A3 上验收。
 
-已部署 v0.35.0rc1、425984 上下文的生产组请使用[单次切换与回退手册](docs/production-perf.md)。仅此升级流程在独立目录启用小批次 Fused MC2。通用安装默认沿用标准 MC2。
+Docker 生产模板默认启用小批次 Fused MC2，使用独立容器和缓存目录。现有部署不会自动切换到新模板。
 
 ## 特性
 
@@ -123,9 +123,14 @@ temperature=0，DSpark 推测解码；**16384 批次 + external LB/router**（�
 
 ## 快速开始
 
-按[离线部署指南](docs/offline-deployment.md)准备独立配置。保留现网模型绝对路径和密钥，使用全新容器名和编译缓存。不要覆盖现网配置。
-`make image-test` 在临时容器中进行无网络测试。`make checkpoint` 对现有权重做完整校验，须在停流前完成。
-确认驱动、HCCS、LingQu 和内存满足要求后，在维护窗口执行[第 7 节](docs/upgrade-v0.35.0rc1-plan.md#7-single-cutover-with-rollback)。
+在新目录复制 [Docker 模板](config/dsv41.docker.env.example) 到 `config/dsv41.local.env`（权限 0600）。核对模型路径、填入密钥，首次运行 `make checkpoint`。按[简明手册](docs/production-perf.md)在上游摘流并停掉旧组后执行以下命令。
+
+```bash
+bash scripts/watchdog.sh start
+bash scripts/watchdog.sh status
+```
+
+等待 watchdog、vLLM、router 和池健康后放流。下次停机先摘流，再执行 `bash scripts/watchdog.sh stop --all`。单独的 `stop` 只停 watchdog。更多信息见[环境与排障](docs/offline-deployment.md)和[可选自动切换](docs/automated-cutover.md)。
 
 ## 调用示例
 

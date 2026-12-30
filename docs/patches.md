@@ -71,7 +71,7 @@ Ascend DSpark 调用的 DFlash 基类首次完成真实 FULL 草稿图调度后�
 
 - 0003 仅在通过权重名称审计后，允许 DSpark 跳过整片主模型权重。混合分片保留，记录每个加载进程实际参数数目。
 - 0004 在 DSA builder 内缓存固定模型维度。
-- 0005 在[生产切换](production-perf.md)启用的 `DSV41_BOUNDED_MC2=1` 下校验 A3、TP4/DP4/EP16、K5、容量和 DP 同步。按跨 DP 最大 token 数为主模型和草稿选择相同通信方式，1–192 走镜像内置 W4A8 融合算子，更大的批次走 ALLTOALL。仅 KV 加载的空上下文不选融合。图捕获后汇总启动证据，保留 `DSV41_DRAFT_FULL` 的独立检查。禁用时沿用原选择器。
+- 0005 在 [Docker 生产模板](../config/dsv41.docker.env.example) 默认启用的 `DSV41_BOUNDED_MC2=1` 下校验 A3、TP4/DP4/EP16、K5、容量和 DP 同步。按跨 DP 最大 token 数为主模型和草稿选择相同通信方式，1–192 走镜像内置 W4A8 融合算子，更大的批次走 ALLTOALL。仅 KV 加载的空上下文不选融合。图捕获后汇总启动证据，保留 `DSV41_DRAFT_FULL` 的独立检查。禁用时沿用原选择器。
 
 ## 2. 随 rc2 退役的补丁
 
