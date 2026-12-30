@@ -24,6 +24,7 @@ cp /tmp/original "$target"
 patches apply
 patches verify
 python3 scripts/compatibility.py --mc2
+python3 -m tests.ut.dsa_builders
 python3 -m tests.ut.bounded_mc2
 python3 -m tests.ut.runtime_evidence
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 ATEN_CPU_CAPABILITY=default python3 -m tests.ut.perf_image

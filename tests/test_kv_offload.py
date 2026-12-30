@@ -89,6 +89,22 @@ echo 'memcache_total_capacity_bytes{medium="dram"}' "$n"
         self.assertFalse(self.sidecar.exists())
         self.assertFalse((self.conf.parent / "ready").exists())
 
+    def test_stopped_deployment_recreates_main_before_reusing_pool(self):
+        self.assert_ok(self.container())
+        self.assert_ok(self.container("down"))
+        self.calls.write_text("")
+        self.assert_ok(self.container("recreate"))
+        self.assert_ok(self.container())
+        self.assert_ok(self.container("pool-health"))
+        calls = self.calls.read_text().splitlines()
+        replaced = calls.index("rm dsv41-test")
+        created = next(i for i, c in enumerate(calls) if "--name dsv41-test --init" in c)
+        installs = [i for i, c in enumerate(calls) if "patch_install.py --rootfs / apply" in c]
+        self.assertEqual(len(installs), 2)
+        self.assertLess(replaced, created)
+        self.assertLess(created, installs[0])
+        self.assertEqual(sum(c.startswith("run -d --pull=never") for c in calls), 3)
+
     def test_uncertain_inspection_never_tears_down_pool(self):
         self.assert_ok(self.container())
         for action in ("down", "recreate"):

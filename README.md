@@ -1,7 +1,7 @@
 # vllm-ascend-deepseek-v41-a3
 
 单机 Atlas A3，Linux ARM64，16 个逻辑设备。生产使用本地 Docker 镜像 `v0.35.0rc1-a3` 和已重组的 x0ken0 1214 W4A8 权重。
-**部署请看 [watchdog 启停与回退简明手册](docs/production-perf.md)。** 本版已做离线验证，尚未在 A3 上验收。
+**部署请看 [watchdog 启停与回退简明手册](docs/production-perf.md)。** 若上版启动报 `_model_dim`，请先看手册开头的故障容器重建步骤。 本版已做离线验证，尚未在 A3 上验收。
 
 Docker 生产模板默认启用小批次 Fused MC2，使用独立容器和缓存目录。现有部署不会自动切换到新模板。
 

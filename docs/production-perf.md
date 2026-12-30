@@ -9,6 +9,31 @@
 | 摘流后排空并停整组 | `bash scripts/watchdog.sh stop --all` |
 | 仅停止守护进程，保留推理服务 | `bash scripts/watchdog.sh stop` |
 
+## 已部署 b5dad52 且预热报错时
+
+仅适用于手动 watchdog 部署，日志含 `AscendDSAV41MetadataBuilder ... has no attribute '_model_dim'`。本节替代下面的首次安装和切换操作。保持上游摘流，确认其他版本没有运行。若已回退到可用的旧组，先按第 2 节停掉它，再操作故障组。
+
+以下假设按上版手册解包至 `/opt/dsv41-v035rc1-perf`，仅使用 `config/dsv41.local.env`，权重、状态和日志均在项目外。将**修复包和配套校验文件**放在 `/opt`。保留原绝对路径才能通过容器归属检查。若有额外配置或目录不同，先核对路径和配置。任一步失败都应保持摘流。
+
+```bash
+cd /opt &&
+sha256sum -c dsv41-v035rc1-perf.tar.gz.sha256 &&
+test ! -e dsv41-v035rc1-perf.b5dad52 &&
+test ! -e dsv41-dsa-stage &&
+mkdir -m 700 dsv41-dsa-stage &&
+tar -xzf dsv41-v035rc1-perf.tar.gz -C dsv41-dsa-stage &&
+install -m 600 dsv41-v035rc1-perf/config/dsv41.local.env dsv41-dsa-stage/dsv41-v035rc1-perf/config/dsv41.local.env &&
+(cd dsv41-v035rc1-perf && bash scripts/watchdog.sh stop --all) &&
+mv dsv41-v035rc1-perf dsv41-v035rc1-perf.b5dad52 &&
+mv dsv41-dsa-stage/dsv41-v035rc1-perf . &&
+rmdir dsv41-dsa-stage &&
+cd dsv41-v035rc1-perf &&
+bash scripts/container.sh recreate &&
+bash scripts/watchdog.sh start
+```
+
+**仅本次修复需要重建故障容器。** 同名补丁内容变更会触发旧容器的校验保护。`recreate` 使用本地固定镜像，替换本实例容器的可写层并重建 KV 池。容器内未挂载的文件不会保留。编译缓存自动切换目录，池需重新预热。权重和原校验记录有效时无需重做 `make checkpoint`。按第 3 节检查本次启动的日志和健康状态，全部通过后再放流。故障目录备份只供排查，回退目标仍为上一个可用版本。
+
 ## 1. 首次安装，旧服务继续运行
 
 将本次发布包和同批次 SHA-256 文件放入 `/opt`。保留旧目录、旧容器和配置供回退。若新目录已存在，先确认版本和实例归属，切勿覆盖。

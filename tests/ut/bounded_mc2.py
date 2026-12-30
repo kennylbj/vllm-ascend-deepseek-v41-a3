@@ -1,10 +1,12 @@
 """Run the installed A3 selection and sync logic with simulated groups, no driver."""
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 import ast
 import bisect
 import math
 from contextlib import redirect_stdout
+from dataclasses import dataclass
 from enum import Enum
 from io import StringIO
 import os
@@ -31,7 +33,7 @@ def extract(path, *names):
 extract(Path("/vllm-workspace/vllm/vllm/config/compilation.py"), "decode_cudagraph_capture_shapes")
 extract(root / "utils.py", "requires_collective_draft_step", "should_skip_allreduce_across_dp_group",
         "can_force_lockstep_draft_without_dp_sync")
-QuantType = NS(NONE=0, W4A8=1)
+QuantType = NS(NONE=0, W4A8=1, W4A8MXFP=2)
 MoECommPolicy = NS(ALLGATHER="ag")
 logger = NS(debug=lambda *args: None)
 with patch.dict(os.environ, DSV41_BOUNDED_MC2="1"):
@@ -127,8 +129,9 @@ def method(path, cls, name):
     return local[name]
 
 
-class AlltoAllCommImpl(NS):
-    pass
+class TokenDispatcherWithMC2(NS):
+    ep_world_size = 16
+    moe_all_to_all_group_name = "ep"
 
 
 class Tensor:
@@ -167,8 +170,10 @@ print("Installed MRV2 platform hook uses DP maximum on active, idle and draft ra
 
 _DSV41_PATHS = set()
 _EXTRA_CTX = NS(use_mega_moe=False, moe_comm_method=object())
-MoEWeights = FusedExpertsResult = NS
-TokenDispatcherWithMC2 = NS
+MoEWeights = NS
+TokenDispatcherWithAllGather = TokenDispatcherWithAll2AllV = Mock
+PrepareAndFinalizeWithMC2 = PrepareAndFinalizeWithAll2All = PrepareAndFinalizeWithAllGather = Mock()
+_MoECommMethods = {}
 torch = Mock(bfloat16="bf16")
 kernel = torch.ops._C_ascend.dispatch_ffn_combine
 maybe_record_event = Mock()
@@ -177,34 +182,46 @@ build_mlp_compute_input = Mock()
 apply_moe_mlp = Mock(return_value=(Tensor(), None))
 comm = "ops/fused_moe/moe_comm_method.py"
 w4 = "quantization/methods/w4a8/w4a8.py"
-fused = method(comm, "FusedMC2CommImpl", "fused_experts")
-a2a = method(comm, "MoECommMethod", "fused_experts")
+# Register both shapes before dispatch, as the target and drafter do. Use
+# the installed constructors and inherited flags, not a synthetic receiver.
+extract(root / comm, "MoECommMethod", "MC2CommImpl", "AllGatherCommImpl", "AlltoAllCommImpl",
+        "FusedMC2CommImpl", "FusedExpertsResult", "_moe_config_key", "get_moe_comm_method",
+        "setup_moe_comm_method")
+shapes = {}
+for experts in (24, 8):
+    moe = NS(num_local_experts=experts, num_experts=experts * 16, ep_size=16,
+             experts_per_token=6 if experts == 24 else 3,
+             swiglu_limit=10, swiglu_alpha=None, swiglu_beta=None)
+    setup_moe_comm_method(moe, QuantType.W4A8)
+    shapes[experts] = moe
+    assert get_moe_comm_method(MoECommType.FUSED_MC2).moe_config is moe
 scheme = type("Scheme", (), {key: method(w4, "AscendW4A8DynamicFusedMoEMethod", key)
                              for key in ("get_fused_mc2_weights", "_get_mlp_weights", "_get_mlp_scale_bias")})()
 scheme.use_expert_weight_list = False
 for experts in (24, 8):
     layer = NS(**{p + s: Tensor() for p in ("w13", "w2") for s in ("_weight", "_weight_scale", "_scale_bias")})
     payload = NS(layer=layer, hidden_states=Tensor(), topk_ids=object(), topk_weights=Mock(), routing=NS(mc2_mask=object()))
-    group = NS(moe_all_to_all_group_name="ep", ep_world_size=16)
-    moe = NS(num_local_experts=experts)
-    op = NS(token_dispatcher=group, moe_config=moe, _dsv41_seen=False,
-            enable_fused_mc2=1, swiglu_limit=10, expert_token_nums=object())
+    moe = shapes[experts]
+    op = get_moe_comm_method(MoECommType.FUSED_MC2, moe)
+    regular = get_moe_comm_method(MoECommType.ALLTOALL, moe)
+    assert op.moe_config is regular.moe_config is moe
+    assert not op._dsv41_seen and not regular._dsv41_seen
     kernel.side_effect = RuntimeError("operator failed")
     try:
-        fused(op, payload, scheme)
+        op.fused_experts(payload, scheme)
     except RuntimeError as exc:
         assert str(exc) == "operator failed" and ("fused", experts) not in _DSV41_PATHS
     else:
         raise AssertionError("kernel error swallowed")
     kernel.side_effect = None
-    fused(op, payload, scheme)
+    op.fused_experts(payload, scheme)
     args = kernel.call_args.kwargs
     assert args["world_size"] == 16 and args["max_output_size"] == 65536
     assert args["x_active_mask"] is payload.routing.mc2_mask
     assert tuple(args[k] for k in ("weight1", "scale1", "weight2", "scale2")) == scheme._get_mlp_weights(layer)
     assert (args["bias1"], args["bias2"]) == scheme._get_mlp_scale_bias(layer)
-    regular = AlltoAllCommImpl(moe_config=moe, token_dispatcher=Mock(), _dsv41_seen=False)
-    a2a(regular, payload, scheme)
+    regular.fused_experts(payload, scheme)
+    assert op._dsv41_seen and regular._dsv41_seen
     assert {("a2a", experts), ("fused", experts)} <= _DSV41_PATHS
 
 worker = root / "worker/worker.py"

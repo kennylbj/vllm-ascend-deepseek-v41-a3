@@ -138,6 +138,18 @@ class PatchInstallTest(unittest.TestCase):
         self.assert_failed(self.patches("apply"), "源码与补丁记录不一致")
         self.assertEqual(self.slot.read_text(), "slot = 0\n")
 
+    def test_same_filename_hotfix_cannot_reuse_installed_patch(self):
+        self.assert_ok(self.patches("apply"))
+        patch = self.ascend_patches / "0002-slot.patch"
+        patch.write_text(patch.read_text().replace("+slot = 1", "+slot = 2"))
+        for action in ("verify", "apply"):
+            self.assert_failed(self.patches(action), "补丁序列已变更")
+            self.assertEqual(self.slot.read_text(), "slot = 1\n")
+        self.assert_ok(self.patches("revert", "--force"))
+        self.assert_ok(self.patches("apply"))
+        self.assert_ok(self.patches("verify"))
+        self.assertEqual(self.slot.read_text(), "slot = 2\n")
+
     def test_series_reorder_and_removal_require_explicit_revert(self):
         self.assert_ok(self.patches("apply"))
         series = self.ascend_patches / "series.conf"
