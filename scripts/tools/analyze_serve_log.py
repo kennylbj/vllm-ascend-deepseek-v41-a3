@@ -12,8 +12,8 @@ two runs (before/after a router or scheduler change):
   * stall rate vs. prefill activity (KV growth is used as the prefill proxy)
   * per-bucket KV usage, queue depth, hit rate, uncached prefill per rank
 
-    python3 scripts/analyze_serve_log.py logs/serve_*.log
-    python3 scripts/analyze_serve_log.py logs/serve_*.log --since 09:30 --until 10:45
+    python3 scripts/tools/analyze_serve_log.py logs/serve_*.log
+    python3 scripts/tools/analyze_serve_log.py logs/serve_*.log --since 09:30 --until 10:45
 
 Pure standard library, Python >= 3.7, never writes anything.
 """

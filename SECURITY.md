@@ -45,8 +45,8 @@ shared.
 
 Scripts run as root to access NPU devices and the rootfs. Consequences:
 
-- Keep `DSV41_CLEAN_ALL_VLLM=0` for instance-scoped cleanup. Setting it to 1
-  also targets unrelated VLLM workers on the node.
+- Choose a unique instance ID and dedicated PID directory. The controller only
+  signals workers tagged for that instance.
 - Config files are sourced as shell. Only edit files you trust; do not point
   `DSV41_PROJECT_ROOT/config` at world-writable locations.
 - The rootfs is extracted from a remote registry. Layer content is verified

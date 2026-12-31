@@ -21,6 +21,8 @@ class Endpoint(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/v1/models":
+            return self.reply({}, 401)
         if self.path == "/health":
             if self.server.server_port == 18020 and not supervisor_up:
                 return self.reply("loading", 503)
@@ -98,11 +100,18 @@ if __name__ == "__main__":
                        DSV41_RESULTS=tmp, DSV41_PID_DIR=tmp, DSV41_LOG_DIR=tmp,
                        DSV41_SWA_BOUNDED_REPLAY=str(int(replay)), DSV41_BASE_URL="http://127.0.0.1:18021")
             log = "Ascend MRV2 decoder bounded replay: layers 20-39\n" if replay else ""
-            log += "".join(f"DSV41_DRAFT_FULL dp={i} tp={j} async=True hma=True swa={replay} k=5\n"
+            log += "".join(f"DSV41_DRAFT_LOAD pid={4*i+j} tp={j} params=125\nDSV41_DRAFT_FULL dp={i} tp={j} async=True hma=True swa={replay} k=5\n"
                            for i in range(4) for j in range(4))
             (base / ("serve_" + run + ".log")).write_text(log)
             for pool in ("0", "1"):
-                env.update(DSV41_KV_OFFLOAD=pool, DSV41_ALLOW_REDUCED_PROFILE=str(1 - int(pool)))
+                env.update(DSV41_BOUNDED_MC2="0", DSV41_KV_OFFLOAD=pool, DSV41_ALLOW_REDUCED_PROFILE=str(1 - int(pool)))
+                if pool == "1" and not replay:
+                    env.update(DSV41_BOUNDED_MC2="1", DSV41_MAX_MODEL_LEN="425984")
+                    log += "".join(f"DSV41_MC2 dp={i} tp={j} limit=192 fused=24,8 alltoall=24 kv_bytes=30 graph_bytes=1\n"
+                                   for i in range(4) for j in range(4))
+                    log += "".join(f"(EngineCore_DP{i} pid=1) NPU KV cache size: 5,944,000 tokens\n"
+                                   for i in range(4))
+                    (base / ("serve_" + run + ".log")).write_text(log)
                 fingerprint = subprocess.check_output(["bash", "scripts/serve.sh", "fingerprint"],
                                                       text=True, env=env).strip()
                 (base / "fixture.run").write_text(run + " " + fingerprint + "\n")
@@ -117,11 +126,11 @@ if __name__ == "__main__":
                     assert not drain.exists()
                 else:
                     # Exercise HTTP acceptance without requiring the Docker socket.
-                    invoke(["python3", "scripts/acceptance.py"])
+                    invoke(["python3", "scripts/tools/acceptance.py"])
                     assert counts == [5, 5], counts
                     if not replay:
                         original.clear()
                         counts = [0, 0]
                         tiny_hit = True
-                        invoke(["python3", "scripts/acceptance.py"], "local reused 128 tokens")
+                        invoke(["python3", "scripts/tools/acceptance.py"], "local reused 128 tokens")
             print("Loopback resume and cache acceptance passed, replay =", replay)

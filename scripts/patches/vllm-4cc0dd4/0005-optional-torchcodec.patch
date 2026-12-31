@@ -1,0 +1,12 @@
+diff --git a/vllm/utils/import_utils.py b/vllm/utils/import_utils.py
+--- a/vllm/utils/import_utils.py
++++ b/vllm/utils/import_utils.py
+@@ -692,7 +692,7 @@
+ 
+ def has_torchcodec_image_decoding() -> bool:
+     """Whether `torchcodec.decoders.decode_image` is available."""
+-    if not _has_module("torchcodec.decoders"):
++    if not _has_module_spec("torchcodec") or not _has_module("torchcodec.decoders"):
+         return False
+     decoders = importlib.import_module("torchcodec.decoders")
+     return hasattr(decoders, "decode_image")

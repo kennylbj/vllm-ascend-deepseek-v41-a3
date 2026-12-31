@@ -42,26 +42,39 @@ done
 if [ -n "${INVOCATION_ID:-}" ] && [ "${DSV41_IN_CONTAINER:-0}" != 1 ]; then
   dsv41_private_config /etc/dsv41.env || exit 1
 fi
-_dsv41_env_backup=$(mktemp "${TMPDIR:-/tmp}/dsv41-env.XXXXXX")
-export -p | grep -E '^declare -x DSV41_[A-Za-z0-9_]+=' > "$_dsv41_env_backup" || true
-for _dsv41_cfg in \
-  "$DSV41_PROJECT_ROOT/config/dsv41.env" \
-  "$DSV41_PROJECT_ROOT/config/dsv41.local.env"; do
-  if [ -f "$_dsv41_cfg" ]; then
+# Keep exported credentials in memory. Child processes inherit the resolved
+# settings, including their origins, so one launch uses a consistent snapshot.
+dsv41_load_config() {
+  local name file
+  local -a inherited=()
+  while IFS= read -r name; do
+    case "$name" in
+      DSV41_*) inherited+=("$name=${!name}") ;;
+    esac
+  done < <(compgen -e)
+  DSV41_GPU_MEM_UTIL_SOURCE=default
+  DSV41_BOUNDED_MC2_SOURCE=default
+  if [ -n "${DSV41_GPU_MEM_UTIL:-}" ]; then DSV41_GPU_MEM_UTIL_SOURCE=environment; fi
+  if [ -n "${DSV41_BOUNDED_MC2:-}" ]; then DSV41_BOUNDED_MC2_SOURCE=environment; fi
+  for file in "$DSV41_PROJECT_ROOT/config/dsv41.env" "$DSV41_PROJECT_ROOT/config/dsv41.local.env"; do
+    [ -f "$file" ] || continue
     set -a
     # shellcheck disable=SC1090
-    . "$_dsv41_cfg"
+    . "$file"
     set +a
-  fi
-done
-if [ -s "$_dsv41_env_backup" ]; then
-  set -a
-  # shellcheck disable=SC1090
-  . "$_dsv41_env_backup"
-  set +a
-fi
-rm -f "$_dsv41_env_backup"
-unset _dsv41_cfg _dsv41_env_backup
+    for name in DSV41_GPU_MEM_UTIL DSV41_BOUNDED_MC2; do
+      local source_var="${name}_SOURCE"
+      if [ "${!source_var}" != environment ] && grep -Eq "^[[:space:]]*(export[[:space:]]+)?$name=" "$file"; then
+        printf -v "$source_var" '%s' "${file##*/}"
+      fi
+    done
+  done
+  export "${inherited[@]}"
+  export DSV41_GPU_MEM_UTIL_SOURCE DSV41_BOUNDED_MC2_SOURCE
+  export DSV41_CONFIG_ROOT="$DSV41_PROJECT_ROOT"
+}
+if [ "${DSV41_CONFIG_ROOT:-}" != "$DSV41_PROJECT_ROOT" ]; then dsv41_load_config; fi
+unset _dsv41_cfg
 
 # ---- paths -----------------------------------------------------------------
 : "${DSV41_ROOTFS:=/cache/dsv41-v035rc1-rootfs}"
@@ -122,6 +135,17 @@ case "$DSV41_LB_MODE" in
   external|internal) ;;
   *) echo "Invalid DSV41_LB_MODE, use external or internal" >&2; exit 1 ;;
 esac
+# Tune the Docker production profile independently of the native fallback.
+if [ "$DSV41_RUNTIME" = docker ]; then
+  : "${DSV41_GPU_MEM_UTIL:=0.88}"
+  if [ "$DSV41_LB_MODE" = external ]; then
+    : "${DSV41_BOUNDED_MC2:=1}"
+  fi
+fi
+: "${DSV41_BOUNDED_MC2:=0}"
+: "${DSV41_GPU_MEM_UTIL:=0.92}"
+: "${DSV41_MAX_MODEL_LEN:=425984}"
+export DSV41_BOUNDED_MC2 DSV41_GPU_MEM_UTIL DSV41_MAX_MODEL_LEN
 DSV41_DRAIN_FILE="$DSV41_PID_DIR/$DSV41_INSTANCE_ID.drain"
 export DSV41_DRAIN_FILE DSV41_LB_MODE DSV41_SWA_BOUNDED_REPLAY
 
@@ -159,9 +183,9 @@ dsv41_reexec_in_container() {
 # True when a cmdline belongs to this deployment's vLLM server. External-LB
 # mode runs a multi-port supervisor whose command line has no --port 8021.
 dsv41_is_serve_cmd() {
-  case "$1" in
-    *vllm.entrypoints.cli.main*"--port $DSV41_PORT"*) return 0 ;;
-    *vllm.entrypoints.cli.main*"--data-parallel-multi-port-external-lb"*"--data-parallel-supervisor-port $DSV41_DP_SUPERVISOR_PORT"*) return 0 ;;
+  case "$1 " in
+    *vllm.entrypoints.cli.main*"--port $DSV41_PORT "*) return 0 ;;
+    *vllm.entrypoints.cli.main*"--data-parallel-multi-port-external-lb"*"--data-parallel-supervisor-port $DSV41_DP_SUPERVISOR_PORT "*) return 0 ;;
   esac
   return 1
 }
@@ -192,33 +216,21 @@ dsv41_find_router_pid() {
     pid=$(cat "$DSV41_ROUTER_PID_FILE" 2>/dev/null || true)
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
-      case "$cmd" in *prefix_router.py*"--listen $DSV41_PORT"*) echo "$pid"; return 0 ;; esac
+      case "$cmd " in *prefix_router.py*"--listen $DSV41_PORT "*) echo "$pid"; return 0 ;; esac
     fi
   fi
   for p in /proc/[0-9]*; do
     pid=${p#/proc/}
     [ -r "$p/cmdline" ] || continue
     cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || continue
-    case "$cmd" in *prefix_router.py*"--listen $DSV41_PORT"*) echo "$pid"; return 0 ;; esac
+    case "$cmd " in *prefix_router.py*"--listen $DSV41_PORT "*) echo "$pid"; return 0 ;; esac
   done
   return 1
 }
 
-# Kill the process tree rooted at $1 (children first is not required for KILL).
-dsv41_collect_descendants() {
-  local root="$1" cur queue seen=" "
-  queue="$root"
-  while [ -n "${queue// /}" ]; do
-    cur=${queue%% *}
-    queue=${queue#"$cur"}; queue=${queue# }
-    case "$seen" in *" $cur "*) continue ;; esac
-    seen="$seen$cur "
-    local c
-    for c in $(ps -o pid= --ppid "$cur" 2>/dev/null); do
-      queue="$queue $c"
-    done
-  done
-  echo "$seen"
+dsv41_owned_pid() {
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] && [ "$1" -gt 1 ] &&
+    grep -qazxF -- "DSV41_PROC_TAG=$DSV41_INSTANCE_ID" "/proc/$1/environ" 2>/dev/null
 }
 
 # ---- process scoping -------------------------------------------------------
@@ -233,39 +245,39 @@ dsv41_instance_pids() {
     pid=${p#/proc/}
     [ "$pid" = "$$" ] && continue
     [ -r "$p/environ" ] || continue
-    if grep -qazxF -- "DSV41_PROC_TAG=$DSV41_INSTANCE_ID" "$p/environ" 2>/dev/null; then
+    if dsv41_owned_pid "$pid"; then
       echo "$pid"
     fi
   done
 }
 
-# Best-effort cleanup of this deployment only: the serve supervisor and its
-# descendants, the router, and any orphaned process carrying our tag.
-# DSV41_CLEAN_ALL_VLLM=1 additionally kills EVERY VLLM:: process on the machine
-# (legacy single-tenant behaviour; off by default).
+# Recheck ownership immediately before signalling, including orphaned workers.
 dsv41_cleanup_residual() {
-  local pid pids=""
-  pid=$(dsv41_find_serve_pid || true)
-  if [ -n "$pid" ]; then
-    pids="$(dsv41_collect_descendants "$pid") $pid"
-  fi
+  local pid i
+  for pid in $(dsv41_instance_pids); do
+    dsv41_owned_pid "$pid" || continue
+    dsv41_log "Cleaning residual worker pid=$pid"
+    kill -KILL "$pid" 2>/dev/null || :
+  done
+  for i in {1..10}; do
+    if [ -z "$(dsv41_instance_pids)" ]; then
+      rm -f "$DSV41_SERVE_PID_FILE" "$DSV41_ROUTER_PID_FILE"
+      return
+    fi
+    sleep 1
+  done
+  dsv41_log "Workers still present. Preserving the pool."
+  return 1
+}
+
+dsv41_stop_router() {
+  local pid i
   pid=$(dsv41_find_router_pid || true)
   if [ -n "$pid" ]; then
-    pids="$pids $pid"
+    dsv41_owned_pid "$pid" || { dsv41_log "Unowned router pid=$pid"; return 1; }
+    kill -TERM "$pid" 2>/dev/null || :
+    for i in {1..10}; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    if dsv41_owned_pid "$pid"; then kill -KILL "$pid" 2>/dev/null || :; fi
   fi
-  pids="$pids $(dsv41_instance_pids | tr '\n' ' ')"
-  if [ "${DSV41_CLEAN_ALL_VLLM:-0}" = "1" ]; then
-    local extra
-    dsv41_log "DSV41_CLEAN_ALL_VLLM=1：同时清理本机所有 VLLM:: 进程"
-    extra=$(ps -eo pid=,comm= 2>/dev/null | awk '$2 ~ /^VLLM::/ {print $1}')
-    pids="$pids $extra"
-  fi
-  pids=$(echo $pids | tr ' ' '\n' | sort -u | tr '\n' ' ')
-  if [ -n "${pids// /}" ]; then
-    dsv41_log "清理残留 vLLM 进程: $pids"
-    # shellcheck disable=SC2086
-    kill -9 $pids 2>/dev/null || true
-  fi
-  sleep 3
-  rm -f "$DSV41_SERVE_PID_FILE"
+  rm -f "$DSV41_ROUTER_PID_FILE"
 }

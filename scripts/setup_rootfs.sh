@@ -102,7 +102,7 @@ else
   if [ -f "$ROOTFS/.dsv41-image" ] && [ "$FORCE" != 1 ] && [ "$DRY_RUN" != 1 ]; then
     echo "[rootfs] 现有 .dsv41-image 与请求的镜像/TAG 不一致，重新解包。"
   fi
-  "$PYTHON" "$SELF_DIR/oci_extract.py" "${ARGS[@]}"
+  "$PYTHON" "$SELF_DIR/tools/oci_extract.py" "${ARGS[@]}"
 fi
 
 [ "$DRY_RUN" = 1 ] && exit 0

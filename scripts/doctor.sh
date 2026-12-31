@@ -116,7 +116,7 @@ if [ "$DSV41_RUNTIME" = "docker" ]; then
     if [ "$cstate" = "running" ]; then
       CONTAINER_RUNNING=1
       ok "容器 $DSV41_CONTAINER 运行中"
-      bash "$SELF_DIR/container.sh" exec -- python3 "$SELF_DIR/checkpoint.py" \
+      bash "$SELF_DIR/container.sh" exec -- python3 "$SELF_DIR/lib/checkpoint.py" \
         "$DSV41_MODEL" "$DSV41_RESULTS/x0ken0-1214.pin" || bad "Checkpoint verification failed"
       if [ "$DSV41_KV_OFFLOAD" = 1 ]; then
         bash "$SELF_DIR/container.sh" pool-health && ok "Memcache provider and capacity" ||

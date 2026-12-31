@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "tools"))
 import acceptance
 import checkpoint
 import memcache_service
@@ -14,6 +15,43 @@ from stream_metrics import counters, interval
 
 
 class UpgradeTests(unittest.TestCase):
+    def test_bounded_profile_requires_every_worker_and_rank(self):
+        normal = ["DSV41_DRAFT_LOAD pid={0}{1} tp={1} params=125\n"
+                  "DSV41_DRAFT_FULL dp={0} tp={1} async=True hma=True swa=False k=5".format(i, j)
+                  for i in range(4) for j in range(4)]
+        markers = ["DSV41_MC2 dp={} tp={} limit=192 fused=24,8 alltoall=24 kv_bytes=42 graph_bytes=7".format(i, j)
+                   for i in range(4) for j in range(4)]
+        sizes = ["(EngineCore_DP{} pid=2) NPU KV cache size: 425,984 tokens".format(i) for i in range(4)]
+        good = markers + sizes
+        acceptance.validate_runtime(normal + good, 4, 4, 5, False, True)
+        with self.assertRaises(RuntimeError):
+            acceptance.validate_runtime(normal + good, 4, 4, 5, False)
+        for bad in (good[1:], good[:-1], good + markers[:1], [good[0].replace("192", "193")] + good[1:],
+                    [good[0].replace("bytes=7", "bytes=0")] + good[1:],
+                    [good[0].replace("24,8", "24")] + good[1:], good[:-1] + [good[-1].replace("984", "983")]):
+            with self.assertRaises(RuntimeError):
+                acceptance.validate_runtime(normal + bad, 4, 4, 5, False, True)
+
+    def test_expert_layout_rejects_missing_or_incompatible_projections(self):
+        cfg = dict(hidden_size=5120, moe_intermediate_size=2304, num_hidden_layers=40, n_routed_experts=384,
+                   dspark_n_routed_experts=128, n_shared_experts=1, num_experts_per_tok=6, dspark_num_experts_per_tok=3)
+        class Types(dict):
+            def get(self, key):
+                return "W8A8_DYNAMIC" if ".shared_experts." in key else "W4A8_DYNAMIC"
+
+        class Index:
+            missing = None
+
+            def __contains__(self, key):
+                return key != self.missing
+
+        index = Index()
+        checkpoint.verify_expert_layout(cfg, Types(), index)
+        for index.missing in ("mtp.2.ffn.experts.127.w3.scale_bias", "layers.39.ffn.shared_experts.w2.weight_scale",
+                              "layers.0.ffn.experts.0.w1.weight"):
+            with self.assertRaises(ValueError):
+                checkpoint.verify_expert_layout(cfg, Types(), index)
+
     @staticmethod
     def engram_shard(root, filename, entries):
         # Only the active projections appear in the index for engram_extra.
@@ -111,10 +149,10 @@ class UpgradeTests(unittest.TestCase):
             acceptance.assert_increase("rank1", {}, before, names)
 
     def test_runtime_requires_each_rank_and_real_graph(self):
-        lines = ["DSV41_DRAFT_FULL dp={} tp={} async=True hma=True swa=False k=5".format(i, j)
+        lines = ["DSV41_DRAFT_LOAD pid={0}{1} tp={1} params=125\nDSV41_DRAFT_FULL dp={0} tp={1} async=True hma=True swa=False k=5".format(i, j)
                  for i in range(4) for j in range(4)]
         acceptance.validate_runtime(lines, 4, 4, 5, False)
-        for bad in (lines[:-1], lines[1:] + [lines[1]], ["capturing graph"],
+        for bad in ([l.replace("params=125", "params=124") for l in lines], lines[:-1], lines[1:] + [lines[1]], ["capturing graph"],
                     [line.replace("async=True", "async=False") for line in lines],
                     [line.replace("hma=True", "hma=False") for line in lines]):
             with self.assertRaises(RuntimeError):
@@ -134,7 +172,7 @@ class UpgradeTests(unittest.TestCase):
             pointer = Path(tmp) / "fixture.run"
             log = Path(tmp) / ("serve_" + run + ".log")
             log.write_text("".join(
-                "DSV41_DRAFT_FULL dp={} tp={} async=True hma=True swa=False k=5\n".format(i, j)
+                "DSV41_DRAFT_LOAD pid={0}{1} tp={1} params=125\nDSV41_DRAFT_FULL dp={0} tp={1} async=True hma=True swa=False k=5\n".format(i, j)
                 for i in range(4) for j in range(4)))
             ranks = ["http://rank{}".format(i) for i in range(4)]
             headers = {"Authorization": "Bearer fixture"}

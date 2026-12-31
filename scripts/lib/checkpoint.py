@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sys
 
 
 MANIFEST = Path(__file__).with_name("x0ken0-1214.sha256")
@@ -25,6 +26,26 @@ def digest(path):
     return h.hexdigest()
 
 
+def verify_expert_layout(cfg, q, index):
+    require((cfg["hidden_size"], cfg["moe_intermediate_size"], cfg["num_hidden_layers"],
+             cfg["n_routed_experts"], cfg["dspark_n_routed_experts"], cfg["n_shared_experts"],
+             cfg["num_experts_per_tok"], cfg["dspark_num_experts_per_tok"]) ==
+            (5120, 2304, 40, 384, 128, 1, 6, 3)
+            and not any(cfg.get("expert_swiglu_limit_list") or ()), "unexpected 1214 MoE geometry")
+    for tree, layers, experts in (("layers", 40, 384), ("mtp", 3, 128)):
+        for layer in range(layers):
+            prefix = "{}.{}.ffn.".format(tree, layer)
+            for proj in ("w1", "w2", "w3"):
+                key = prefix + "shared_experts." + proj
+                require(q.get(key + ".weight") == "W8A8_DYNAMIC" and key + ".weight" in index
+                        and key + ".weight_scale" in index, "invalid shared projection " + key)
+                for expert in range(experts):
+                    key = prefix + "experts.{}.{}".format(expert, proj)
+                    require(q.get(key + ".weight") == q.get(key + ".scale_bias") == "W4A8_DYNAMIC"
+                            and key + ".weight" in index and key + ".scale_bias" in index
+                            and key + ".weight_scale" in index, "invalid routed projection " + key)
+
+
 def layout(root):
     config = json.loads((root / "config.json").read_text())
     cfg = config["text_config"]
@@ -33,25 +54,20 @@ def layout(root):
             and cfg["num_nextn_predict_layers"] == 3, "unexpected x0ken0 configuration")
     q = json.loads((root / "quant_model_description.json").read_text())
     index = json.loads((root / INDEX).read_text())["weight_map"]
+    verify_expert_layout(cfg, q, index)
     shards = defaultdict(set)
     for key, name in index.items():
         shards[name].add(key)
     require({name for name in shards if name.startswith("mtpq-")} ==
             {"mtpq-{:05}-of-00004.safetensors".format(i) for i in range(1, 5)},
             "expected all four quantized DSpark shards")
-    for tree, layers, experts in (("layers", 40, 384), ("mtp", 3, 128)):
+    for tree, layers in (("layers", 40), ("mtp", 3)):
         for layer in range(layers):
             prefix = "{}.{}.".format(tree, layer)
             for proj in ("wkv", "wq_a", "wq_b"):
                 key = prefix + "attn." + proj
                 require(q[key + ".weight"] == "W8A8_DYNAMIC" and key + ".weight_scale" in index,
                         "invalid attention " + key)
-            for expert in range(experts):
-                for proj in ("w1", "w2", "w3"):
-                    key = prefix + "ffn.experts.{}.{}".format(expert, proj)
-                    require(q[key + ".weight"] == "W4A8_DYNAMIC"
-                            and key + ".scale_bias" in index and key + ".weight_scale" in index,
-                            "invalid routed projection " + key)
     return shards
 
 
@@ -84,9 +100,10 @@ def header(path, keys):
             require(t["dtype"] == "I8", name)
         if name.startswith("mtp.") and ".experts." in name and name.endswith(".weight"):
             require(t["dtype"] == "I8", name)
+    return set(data)
 
 
-def check(root, stamp, full):
+def check(root, stamp, full, draft=False):
     pins = {n: h for h, n in (line.split() for line in MANIFEST.read_text().splitlines())}
     for name in pins:
         if not name.endswith(".safetensors"):
@@ -96,10 +113,11 @@ def check(root, stamp, full):
     require(set(shards) | {"optional/quarot.safetensors"} == tensors, "unexpected shard list")
     require(all(p.name in tensors for p in root.glob("*.safetensors")), "mixed checkpoints")
     record = {"root": str(root.resolve()), "release": digest(MANIFEST), "files": {}}
+    names = {}
     for name in sorted(tensors):
         path = root / name
         stat = path.stat()
-        header(path, shards.get(name))
+        names[name] = header(path, shards.get(name))
         if full:
             require(digest(path) == pins[name], "weight drift " + name)
         record["files"][name] = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino]
@@ -112,7 +130,16 @@ def check(root, stamp, full):
         require(stamp.exists() and json.loads(stamp.read_text()) == record,
                 "absent or stale checkpoint pin, run make checkpoint before rollout")
     print("x0ken0 1214 verified, {} indexed shards, mode {}".format(
-        len(shards), "full SHA256" if full else "metadata and file identity"))
+        len(shards), "full SHA256" if full else "metadata and file identity"), file=sys.stderr)
+    if draft:
+        try:
+            from draft_audit import audit
+            skipped, count = audit({key: names[key] for key in shards})
+            print("DSpark verified {} inputs, {} pure main shards".format(count, skipped), file=sys.stderr)
+            return bool(skipped)
+        except Exception as exc:
+            print("DSpark audit unavailable ({}), use full loader".format(type(exc).__name__), file=sys.stderr)
+            return False
 
 
 if __name__ == "__main__":
@@ -120,5 +147,8 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("stamp", type=Path)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--draft", action="store_true")
     args = parser.parse_args()
-    check(args.root, args.stamp, args.full)
+    enabled = check(args.root, args.stamp, args.full, args.draft)
+    if args.draft:
+        print(int(enabled))

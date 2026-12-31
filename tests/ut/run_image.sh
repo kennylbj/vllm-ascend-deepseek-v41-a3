@@ -6,6 +6,7 @@ cd "$(dirname "$0")/../.."
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$DSV41_IMAGE")" = "linux/arm64 $DSV41_RELEASE_ID"
 docker run --rm --pull=never --network none --platform linux/arm64 \
   -v "$PWD/scripts:/input/scripts:ro" -v "$PWD/tests:/input/tests:ro" \
+  -v "$PWD/config/dsv41.docker.env.example:/input/config/dsv41.docker.env.example:ro" \
   -v "$PWD/Makefile:/input/Makefile:ro" -v "$PWD/examples:/input/examples:ro" \
   --entrypoint bash "$DSV41_RELEASE_ID" -ec '
     mkdir /check

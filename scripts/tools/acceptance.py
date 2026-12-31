@@ -88,24 +88,49 @@ def assert_increase(base, headers, before, names):
 
 
 FULL = re.compile(r"DSV41_DRAFT_FULL dp=(\d+) tp=(\d+) async=(\w+) hma=(\w+) swa=(\w+) k=(\d+)")
+MC2 = re.compile(r"DSV41_MC2 dp=(\d+) tp=(\d+) limit=192 fused=24,8 alltoall=24 "
+                 r"kv_bytes=(\d+) graph_bytes=(\d+)\b")
+KV_CAPACITY = re.compile(r"EngineCore_DP(\d+).*?NPU KV cache size: ([\d,]+) tokens")
 
 
-def validate_runtime(lines, dp, tp, k, replay):
+def validate_runtime(lines, dp, tp, k, replay, bounded=False, max_model_len=425984):
     workers = set()
+    paths, capacity = set(), {}
+    loaders = {}
     decoder = False
     for line in lines:
+        if "DSV41_MC2 " in line:
+            record = MC2.search(line)
+            require(bounded and record is not None, "unexpected MC2 profile evidence")
+            rank, shard, kv, graph = map(int, record.groups())
+            require((rank, shard) not in paths and kv > 0 and graph > 0, "invalid MC2 worker or memory")
+            paths.add((rank, shard))
+        size = KV_CAPACITY.search(line)
+        if bounded and size:
+            tokens = int(size[2].replace(",", ""))
+            require(tokens >= max_model_len, "insufficient KV capacity")
+            capacity[int(size[1])] = tokens
         if "Ascend decoder bounded replay is disabled:" in line and replay:
             raise RuntimeError("bounded replay downgraded")
         if "Ascend MRV2 decoder bounded replay: layers" in line:
             decoder = True
+        for pid, shard, count in re.findall(r"DSV41_DRAFT_LOAD pid=(\d+) tp=(\d+) params=(\d+)", line):
+            require(int(count) == 125, "unexpected 1214 DSpark parameter count")
+            loaders[pid] = int(shard)
         for match in FULL.finditer(line):
             rank, shard, scheduling, hma, swa, draft = match.groups()
             require((scheduling, hma, swa, draft) == ("True", "True", str(replay), str(k)),
                     "unexpected resolved scheduler, cache or DSpark config " + match.group())
             workers.add((int(rank), int(shard)))
+    require(sorted(loaders.values()) == sorted(list(range(tp)) * dp),
+            "missing or unexpected DSpark loader evidence")
     require(workers == {(i, j) for i in range(dp) for j in range(tp)},
             "missing or unexpected DSpark FULL worker evidence " + str(sorted(workers)))
     require(decoder == replay, "decoder replay mode mismatch or missing startup evidence")
+    if bounded:
+        require(paths == workers, "missing bounded MC2 profile/capture evidence")
+        require(set(capacity) == set(range(dp)), "missing per-rank KV capacity")
+        print("Bounded MC2 profile/capture and per-rank KV verified", capacity)
 
 
 def runtime_check(env, headers, ranks):
@@ -115,6 +140,14 @@ def runtime_check(env, headers, ranks):
     require(re.fullmatch(r"dsv41rc1-\d{8}_\d{6}-\d+", run_id), "invalid run identifier")
     require(fingerprint == env["DSV41_EXPECTED_CACHE_ID"], "effective launch settings changed")
     log = Path(env["DSV41_RESULTS"]) / ("serve_" + run_id + ".log")
+    if env.get("DSV41_RUNTIME") == "docker":
+        for rank in ranks:
+            try:
+                read_url(rank + "/v1/models", {})
+            except urllib.error.HTTPError as exc:
+                require(exc.code in (401, 403), "unexpected anonymous model status")
+            else:
+                raise RuntimeError("unauthenticated model access")
     # A successful prefill alone doesn't prove that draft decode used a graph.
     for rank in ranks:
         body = dict(model=env["DSV41_SERVED_NAME"], max_tokens=32, temperature=0,
@@ -127,7 +160,8 @@ def runtime_check(env, headers, ranks):
         read_url("http://127.0.0.1:{}/router/ready".format(env["DSV41_PORT"]), {})
     with log.open(errors="replace") as src:
         validate_runtime(src, int(env["DSV41_DP"]), int(env["DSV41_TP"]),
-                         int(env.get("DSV41_SPEC_TOKENS", "5")), env["DSV41_SWA_BOUNDED_REPLAY"] == "1")
+                         int(env.get("DSV41_SPEC_TOKENS", "5")), env["DSV41_SWA_BOUNDED_REPLAY"] == "1",
+                         env.get("DSV41_BOUNDED_MC2") == "1", int(env.get("DSV41_MAX_MODEL_LEN", "425984")))
     require(pointer.read_text() == record, "engine restarted during checks")
     print("DSpark FULL dispatch, async scheduling, hybrid cache and SWA mode verified")
 

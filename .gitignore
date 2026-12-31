@@ -21,3 +21,6 @@ config/dsv41.local.env
 .vscode/
 
 tmp/
+
+# Host-only single-cutover journal
+.cutover/

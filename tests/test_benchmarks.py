@@ -7,14 +7,12 @@ import sys
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "tools"))
 import stream_metrics as sm
 
 try:
     from aiohttp import web
-    import bench_2k
-    import bench_8k
-    import bench_dual
+    import bench
 except ImportError:
     web = None
 
@@ -65,10 +63,10 @@ class BenchTests(unittest.TestCase):
             base = "http://127.0.0.1:{}".format(runner.addresses[0][1])
             headers = {"Authorization": "Bearer fixture"}
             try:
-                await bench_dual.run_level(base, "m", list("ABCD"), 10, 4, headers, 1, 4)
+                await bench.run_level(base, "m", list("ABCD"), 10, 4, headers, 1, 4)
                 self.assertCountEqual(seen, list("ABCD"))
-                await bench_2k.run_level(base, "m", "single", 10, 4, headers, 1, 4)
-                await bench_8k.run_level(base, "m", "single", 10, 4, headers, 4)
+                await bench.run_level(base, "m", ["single"], 10, 4, headers, 1, 4)
+                await bench.run_level(base, "m", [bench.LONG_PARAGRAPH], 10, 4, headers, 1, 4)
                 self.assertFalse(pending)
             finally:
                 await runner.cleanup()
@@ -81,3 +79,23 @@ class BenchTests(unittest.TestCase):
             asyncio.run(go())
         for i in range(4):
             self.assertEqual(captured.getvalue().count("rank {} requests=1 acceptance=60.0%".format(i)), 3)
+
+    @unittest.skipUnless(web, "aiohttp required")
+    def test_mixed_cold_prompt_follows_all_first_tokens(self):
+        async def go():
+            gate = asyncio.Event()
+            warm = []
+            async def fake(session, url, payload, on_first=None):
+                if on_first:
+                    warm.append(payload["prompt"])
+                    on_first()
+                    await gate.wait()
+                    return "warm"
+                self.assertEqual(warm, list("ABCD"))
+                self.assertGreater(len(payload["prompt"]), 50000)
+                gate.set()
+                return "cold"
+            with patch.object(bench, "one_request", fake):
+                result = await bench.mixed(None, "url", "model", list("ABCD"), 4)
+            self.assertEqual(result, ["warm"] * 4 + ["cold"])
+        asyncio.run(go())

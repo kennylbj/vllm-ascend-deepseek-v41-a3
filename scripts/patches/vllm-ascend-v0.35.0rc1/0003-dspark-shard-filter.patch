@@ -1,0 +1,49 @@
+diff --git a/vllm_ascend/models/deepseek_v41/dspark.py b/vllm_ascend/models/deepseek_v41/dspark.py
+--- a/vllm_ascend/models/deepseek_v41/dspark.py
++++ b/vllm_ascend/models/deepseek_v41/dspark.py
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """DeepSeek V4.1 dSPark draft model for Ascend."""
+ 
++import os
++import time
+ import typing
+ from collections.abc import Iterable
+ 
+@@ -581,12 +583,27 @@
+             context_slot_mapping,
+         )
+ 
++    @property
++    def is_unused_checkpoint_weight(self):
++        # Only the verified 1214 launcher opts in. DefaultModelLoader applies
++        # this to whole files, before the multithreaded iterator starts.
++        if os.environ.get("DSV41_VERIFIED_DRAFT") == "1":
++            return self._unused_main_weight
++        return None
++
++    @staticmethod
++    def _unused_main_weight(name: str) -> bool:
++        # Both the original remapper and the WKV duplicator reject these.
++        # Keep every unknown key and therefore every mixed shard.
++        return name.startswith("layers.") and name[7:].partition(".")[0].isdigit() and "." in name[7:]
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         """Load the ``mtp.{i}.*`` draft weights from the target checkpoint.
+ 
+         Non-MTP weights belong to the target model and are skipped, except for
+         standalone embedding/head weights used by the Ascend draft loader.
+         """
++        started = time.monotonic()
+         expert_mapping = self.model.get_expert_mapping()
+ 
+         # (param_name, checkpoint shard name, shard_id) for non-expert
+@@ -705,6 +722,8 @@
+             prepare_flashmla_input_projections(self.model.layers.values())
+ 
+         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
++        print(f"DSV41_DRAFT_LOAD pid={os.getpid()} tp={tp_rank} params={len(loaded_params)} "
++              f"seconds={time.monotonic() - started:.2f}", flush=True)
+         return loaded_params
+ 
+     def _remap_checkpoint_name(self, name: str) -> str | None:
